@@ -68,6 +68,7 @@ public:
     // Power-off integration: program the RX8130 alarm for the next enabled powerWake alarm and arm
     // the PM1 G0 line so the shut-down board is powered back on at the alarm time. Returns false when
     // there is nothing to arm (no such alarm, RTC not usable).
+    bool canWakeFromOff(const AlarmRecord& alarm) const;
     bool armRtcAlarm();
     void disarmRtcAlarm();
 

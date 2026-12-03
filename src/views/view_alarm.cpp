@@ -402,7 +402,8 @@ void ViewAlarm::drawEditor(M5GFX& gfx) {
                 toggleRow(gfx, r, "Backlight", _draft.backlight);
                 break;
             case EditRow::WakeFromOff:
-                toggleRow(gfx, r, "Wake from off", _draft.powerWake);
+                toggleRow(gfx, r, _draft.powerWake && !AlarmService::getInstance().canWakeFromOff(_draft)
+                                      ? "Wake unavailable" : "Wake from off", _draft.powerWake);
                 break;
             case EditRow::Ringtone:
                 valueRow(gfx, r, "Ringtone", toneLabel(_draft.tone));

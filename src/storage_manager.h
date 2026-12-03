@@ -4,6 +4,7 @@
 #include <Preferences.h>
 #include <vector>
 #include <string>
+#include "radio_config.h"
 
 namespace MonoMesh {
 
@@ -40,6 +41,8 @@ struct SettingsConfig {
     char longName[32];
     char shortName[8];
     float frequency;
+    RadioRegion radioRegion = RadioRegion::Unknown;
+    uint16_t frequencySlot = 0; // 0 keeps the absolute frequency from a legacy config
     int8_t txPower;
     uint8_t modemPreset; // 0=LongFast, 1=LongModerate, 2=LongSlow, 3=MediumSlow, 4=MediumFast, 5=ShortFast, 6=ShortSlow
     uint8_t hopLimit;
@@ -145,6 +148,7 @@ public:
     uint64_t getSdFreeBytes() const { return _sdFreeBytes; }
 
     // Settings
+    bool loadSecondaryChannelBackup(std::vector<ChannelConfig>& channels);
     bool loadSettings(SettingsConfig& cfg);
     bool saveSettings(const SettingsConfig& cfg);
 
@@ -179,7 +183,7 @@ public:
 
     // Chat History
     bool appendChatMessage(const SavedMessage& msg);
-    bool updateChatMessageAck(uint32_t id);
+    bool updateChatMessageAck(uint32_t id, uint32_t peer);
     bool loadChatMessages(std::vector<SavedMessage>& messages);
     bool clearChatHistory();
 
@@ -202,7 +206,7 @@ private:
     bool flushNvsMessagesToSd();
     // Recovery path: the settings mirror on the SD card is read back if NVS has no settings at all
     // (wiped partition, failed writes...), so the node name and the radio config are not lost.
-    bool loadSettingsFromConfigJson(SettingsConfig& cfg);
+    bool loadSettingsFromConfigJson(SettingsConfig& cfg, bool* secondaryComplete = nullptr);
 
     // Alarm persistence helpers: the text mirror (one line per alarm) and the single NVS blob.
     bool saveAlarmsFile(const std::vector<AlarmRecord>& alarms);
@@ -223,6 +227,8 @@ private:
         uint8_t publicKey[32];
     };
 
+    bool _standbyChatMounted = false;
+    std::vector<SavedMessage> _pendingSdMessages;
     Preferences _pref;
     bool _sdMounted = false;
     uint64_t _sdTotalBytes = 0;

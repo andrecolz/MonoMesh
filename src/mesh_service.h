@@ -15,7 +15,7 @@
 namespace MonoMesh {
 
 // Firmware version shown on the boot banner and in the settings Info page.
-constexpr const char* MONOMESH_VERSION = "1.0b";
+constexpr const char* MONOMESH_VERSION = "1.2";
 
 constexpr uint32_t NODENUM_BROADCAST = 0xFFFFFFFF;
 // NodeDB in RAM. sizeof(MeshNode) is 248 B on the ESP32-S3, so the vector costs ~31 KB here: the
@@ -29,16 +29,6 @@ enum class NodeRole : uint8_t {
     Client = 0,
     ClientMute = 1,
     Router = 2
-};
-
-enum class ModemPreset {
-    LongFast = 0,
-    LongModerate = 1,
-    LongSlow = 2,
-    MediumSlow = 3,
-    MediumFast = 4,
-    ShortFast = 5,
-    ShortSlow = 6
 };
 
 // Managed-flooding participation. ALL relays everything relayable (decodable and opaque),
@@ -139,6 +129,7 @@ struct PendingAck {
     uint32_t toNode = 0;
     char text[224] = "";
     uint8_t retriesLeft = 3;
+    bool retryQueued = false;
     uint32_t timeoutMs = 8000;
     uint32_t lastSentMillis = 0;
     // Max on-air frame is 255 B (SX1262/RadioLib): 16B header + 239B encrypted payload.
@@ -256,6 +247,10 @@ public:
 
     // Primary channel (Ch 0). Empty name = derived from modem preset (Meshtastic default behaviour)
     const char* getPrimaryChannelName() const;
+    const std::vector<ChannelConfig>& getSecondaryChannels() const { return _secondaryChannels; }
+    bool saveSecondaryChannel(size_t index, ChannelConfig channel);
+    void removeSecondaryChannel(size_t index);
+    bool restoreSecondaryChannels();
     void setPrimaryChannelName(const char* name);
     const char* getPrimaryChannelNameRaw() const { return _primaryChannelName; }
     uint8_t getPrimaryChannelPskLen() const { return _primaryPskLen; }
@@ -321,7 +316,10 @@ public:
     void setModemPreset(ModemPreset preset);
     ModemPreset getModemPreset() const { return _modemPreset; }
     float getFrequency() const { return _frequency; }
-    void setFrequency(float freqMhz);
+    RadioRegion getRadioRegion() const { return _radioRegion; }
+    uint16_t getFrequencySlot() const { return _frequencySlot; }
+    void setRadioRegion(RadioRegion region);
+    void setFrequencySlot(uint16_t slot);
     uint8_t getHopLimit() const { return _hopLimit; }
     void setHopLimit(uint8_t hops);
     uint8_t getFrontlight() const { return _frontlight; }
@@ -357,6 +355,7 @@ public:
     uint8_t getEffectiveDutyCyclePct() const;
     // TX airtime accumulated in the rolling hour (percent of the hour) and the hard limiter state.
     float getHourlyAirtimePct() const;
+    bool isRadioFrequencyValid() const;
     bool canTransmit() const;
     bool isTxLimited() const { return !canTransmit(); }
 
@@ -370,7 +369,6 @@ public:
     void requestNodePersist();
 
     static const char* getPresetName(ModemPreset preset);
-    static const char* getFrequencyRegionName(float freq);
 
     // Callbacks / Periodic
     void broadcastNodeInfo(bool wantResponse = false);
@@ -379,6 +377,8 @@ public:
     void broadcastNeighborInfo();
     void queueOpaqueRelay(const uint8_t* payload, size_t len, uint32_t id, uint8_t hopLimit, float snr);
     uint32_t currentEpoch() const;           // cached unix time (1s), 0 when the RTC is unusable
+    uint32_t getPendingMeshTime() const { return _pendingMeshTime; }
+    void resolveMeshTime(bool accept);
     void maybeSyncRtcFromMesh(uint32_t unixUtc); // honour the "sync time from mesh" setting
     void markNodeHeard(MeshNode& node);      // refresh millis + unix recency stamps
     void sortNodesByRecency();               // local node stays first, the rest by last heard
@@ -405,6 +405,8 @@ private:
     char _localShortName[8] = "MM";
     int8_t _txPower = 22; // dBm
     float _frequency = 869.525f; // EU868 Meshtastic default
+    RadioRegion _radioRegion = RadioRegion::Eu868;
+    uint16_t _frequencySlot = 0;
     ModemPreset _modemPreset = ModemPreset::MediumFast;
     uint8_t _hopLimit = 3;
     uint8_t _frontlight = 30;
@@ -490,6 +492,24 @@ private:
     AutoReplyRate _autoReplyRates[AUTO_REPLY_SLOTS] = {};
     bool allowAutoReply(uint32_t nodeNum);
     TaskHandle_t _radioTask = nullptr;
+    struct RadioTxFrame {
+        uint8_t data[255];
+        uint16_t len;
+        uint32_t airtimeUs;
+        bool retry;
+    };
+    struct RadioTxResult {
+        uint32_t id;
+        uint32_t sender;
+        int16_t status;
+        bool retry;
+    };
+    static constexpr unsigned TX_QUEUE_DEPTH = 6;
+    QueueHandle_t _txQueue = nullptr;
+    QueueHandle_t _txResults = nullptr;
+    unsigned _outstandingTx = 0;
+    uint32_t _txAirtimeByLength[256] = {};
+    void processTxResults();
     QueueHandle_t _rxQueue = nullptr;
     SemaphoreHandle_t _radioMutex = nullptr;
     uint32_t _opaqueRelays = 0;
@@ -497,6 +517,9 @@ private:
     uint32_t _lastNeighborInfoTime = 0;
     bool _bootTelemetrySent = false;
     bool _meshTimeSync = true;
+    uint32_t _pendingMeshTime = 0;
+    uint32_t _meshTimeOfferedAt = 0;
+    uint32_t _meshTimeDecisionAt = 0;
     bool _nodeOrderDirty = false;
     bool _epochBackfilled = false;
     mutable uint32_t _epochCacheMillis = 0;
@@ -542,7 +565,7 @@ private:
     uint32_t _accumulatedTxUs = 0;
     uint32_t _accumulatedRxUs = 0;
     uint32_t _airtimeWindowStart = 0;
-    void recordAirtimeTx(size_t packetLen);
+    void recordAirtimeTx(uint32_t toaUs);
     void updateAirtimeMetrics();
 
     // Queues
@@ -589,7 +612,6 @@ private:
                                   float snr);
     void sendTracerouteReply(uint32_t dest, uint32_t requestId, const uint8_t* payload, size_t len,
                              const uint8_t* chanKey, uint8_t chanKeyLen, uint8_t chanHash);
-    void applyModemPresetLocked(ModemPreset preset);
     bool applyRadioConfig();    // (re)programs frequency/power/preset under the mutex; false on timeout
     // wantResponse must stay false for replies: a unicast position reply that asks for a reply in turn
     // makes two MonoMesh nodes answer each other forever (official firmware replies with it cleared).
@@ -633,7 +655,7 @@ private:
     void handleDecryptedData(uint32_t from, uint32_t to, uint32_t id, const uint8_t* data, size_t len,
                              float snr, float rssi, bool wantAck, bool pkiDecoded,
                              const uint8_t* chanKey, uint8_t chanKeyLen, uint8_t chanHash, uint8_t hopsTaken);
-    bool transmitRaw(const uint8_t* buf, size_t len, bool bypassDutyCycle = false);
+    bool transmitRaw(const uint8_t* buf, size_t len, bool retry = false);
     void updateNode(uint32_t nodeNum, const char* longName, const char* shortName, float snr, float rssi,
                     const uint8_t* pubKey = nullptr, uint8_t battery = 0, float voltage = 0.0f, int8_t role = -1,
                     uint8_t hwModel = 0, int8_t isLicensed = -1, int8_t isUnmessagable = -1);

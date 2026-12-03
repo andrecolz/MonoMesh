@@ -337,8 +337,10 @@ static void handleLowPowerMode() {
 
     // The park at entry can lose the race against a TX in flight: retry until the chip is really
     // asleep, otherwise the radio-off mode would keep paying the ~10 mA RX current.
-    if (!radioOn && !mesh.isRadioSuspended()) {
-        mesh.suspendRadio();
+    if (!radioOn && !mesh.isRadioSuspended() && !mesh.suspendRadio() && mesh.hasPendingRadioWork()) {
+        // A transmission is still using the radio. Keep the CPU awake until
+        // the worker finishes and the radio can be parked safely.
+        return;
     }
 
     // Battery protection runs here too: the clock alone draws next to nothing, but the listening

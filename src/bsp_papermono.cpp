@@ -292,11 +292,29 @@ BatteryState BSP::getBatteryState() {
     return s_cachedState;
 }
 
+namespace {
+// A single snapshot serves all consumers in one UI iteration. Expire it after
+// 100 ms to keep alarm and clock boundary detection responsive.
+bool rtcSnapshotValid = false;
+uint32_t rtcSnapshotAt = 0;
+decltype(M5.Rtc.getDateTime()) rtcSnapshot;
+
+const decltype(M5.Rtc.getDateTime())& readRtcSnapshot() {
+    const uint32_t now = millis();
+    if (!rtcSnapshotValid || now - rtcSnapshotAt >= 100) {
+        rtcSnapshot = M5.Rtc.getDateTime();
+        rtcSnapshotAt = now;
+        rtcSnapshotValid = true;
+    }
+    return rtcSnapshot;
+}
+}
+
 void BSP::getRtcTime(int& hour, int& minute, int& second) {
-    auto time = M5.Rtc.getTime();
-    hour   = time.hours;
-    minute = time.minutes;
-    second = time.seconds;
+    struct tm time = readRtcSnapshot().get_tm();
+    hour = time.tm_hour;
+    minute = time.tm_min;
+    second = time.tm_sec;
 }
 
 void BSP::setRtcTime(int hour, int minute, int second) {
@@ -305,15 +323,16 @@ void BSP::setRtcTime(int hour, int minute, int second) {
     time.minutes = minute;
     time.seconds = second;
     M5.Rtc.setTime(time);
+    rtcSnapshotValid = false;
 }
 
 int BSP::getLocalWeekday() {
     if (!M5.Rtc.isEnabled()) return 0;
-    return M5.Rtc.getDate().weekDay; // 0 = Sunday ... 6 = Saturday
+    return readRtcSnapshot().get_tm().tm_wday; // 0 = Sunday ... 6 = Saturday
 }
 
 uint32_t BSP::getRtcUnix() {
-    auto dt = M5.Rtc.getDateTime();
+    auto dt = readRtcSnapshot();
     struct tm t = dt.get_tm();
     time_t s = mktime(&t);
     if (s <= 0) return 0;
@@ -323,13 +342,13 @@ uint32_t BSP::getRtcUnix() {
 }
 
 bool BSP::isRtcValid() {
-    auto dt = M5.Rtc.getDateTime();
+    auto dt = readRtcSnapshot();
     struct tm t = dt.get_tm();
     return (t.tm_year + 1900) >= 2023;
 }
 
 void BSP::getLocalDateTime(int& year, int& month, int& day, int& hour, int& minute, int& second) {
-    auto dt = M5.Rtc.getDateTime();
+    auto dt = readRtcSnapshot();
     struct tm t = dt.get_tm();
     year = t.tm_year + 1900;
     month = t.tm_mon + 1;
@@ -358,6 +377,7 @@ void BSP::setLocalDateTime(int year, int month, int day, int hour, int minute, i
     m5::rtc_date_t d(tmInfo);
     m5::rtc_time_t ti(tmInfo);
     M5.Rtc.setDateTime(&d, &ti);
+    rtcSnapshotValid = false;
     ESP_LOGI(TAG, "RTC set manually to %04d-%02d-%02d %02d:%02d:%02d (local, UTC%+d)",
              year, month, day, hour, minute, second, (int)_tzOffset);
 }
@@ -366,7 +386,7 @@ void BSP::setLocalDateTime(int year, int month, int day, int hour, int minute, i
 // local time follows immediately while the underlying instant (and UTC) stays put.
 void BSP::addRtcSeconds(int32_t deltaSeconds) {
     if (deltaSeconds == 0) return;
-    auto dt = M5.Rtc.getDateTime();
+    auto dt = readRtcSnapshot();
     struct tm t = dt.get_tm();
     t.tm_isdst = -1;
     time_t s = mktime(&t);
@@ -377,6 +397,7 @@ void BSP::addRtcSeconds(int32_t deltaSeconds) {
     m5::rtc_date_t d(out);
     m5::rtc_time_t ti(out);
     M5.Rtc.setDateTime(&d, &ti);
+    rtcSnapshotValid = false;
     ESP_LOGI(TAG, "RTC shifted by %ld s (timezone change)", (long)deltaSeconds);
 }
 
@@ -928,6 +949,7 @@ void BSP::syncRtcFromUnix(uint32_t unixTimestamp, int8_t tzOffsetHours) {
     m5::rtc_date_t d(tmInfo);
     m5::rtc_time_t ti(tmInfo);
     M5.Rtc.setDateTime(&d, &ti);
+    rtcSnapshotValid = false;
     ESP_LOGI(TAG, "RTC synchronized to %04d-%02d-%02d %02d:%02d:%02d via mesh packet (UTC%+d)",
              tmInfo.tm_year + 1900, tmInfo.tm_mon + 1, tmInfo.tm_mday,
              tmInfo.tm_hour, tmInfo.tm_min, tmInfo.tm_sec, (int)tzOffsetHours);

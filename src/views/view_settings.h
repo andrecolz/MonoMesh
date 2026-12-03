@@ -1,4 +1,5 @@
 #pragma once
+#include "../storage_manager.h"
 
 #include "view_base.h"
 #include "settings_widgets.h"
@@ -36,7 +37,7 @@ private:
         Count
     };
 
-    enum class Modal : uint8_t { None = 0, Select, Time, Date, Confirm };
+    enum class Modal : uint8_t { None = 0, Select, Time, Date, Confirm, FrequencySlot, SecondaryList, SecondaryEdit };
 
     enum class SelectTarget : uint8_t {
         None = 0,
@@ -56,8 +57,8 @@ private:
 
     enum class ConfirmTarget : uint8_t {
         None = 0,
-        Reboot,
-        PowerOff,
+        RemoveSecondary,
+        RestoreSecondary,
         Regenerate,
         ClearChat,
         ClearNodes
@@ -65,6 +66,7 @@ private:
 
     // ---- navigation state ----
     Page _page = Page::Root;
+    int _systemPage = 0;
     Modal _modal = Modal::None;
 
     // ---- select modal ----
@@ -72,7 +74,10 @@ private:
     const char* _selTitle = "";
     int _selCount = 0;
     int _selIndex = 0;
+    int _regionPage = 0;
+    char _regionLabels[8][48] = {};
     const char* _selLabels[8] = {nullptr};
+    uint16_t _slotDraft = 0;
 
     // ---- time / date modals ----
     int _timeH = 12, _timeM = 0;
@@ -113,6 +118,12 @@ private:
     void drawDateTime(M5GFX& gfx, int onlyRow = -1);
     void drawStorage(M5GFX& gfx, int onlyRow = -1);
     void drawModal(M5GFX& gfx);
+    void drawSecondaryModal(M5GFX& gfx);
+    bool handleSecondaryTouch(const TouchEvent& ev);
+    ChannelConfig _secondaryDraft = {};
+    size_t _secondaryIndex = 0;
+    const char* _secondaryError = nullptr;
+    void drawSlotPicker(M5GFX& gfx, bool valueOnly);
     void drawTimeModal(M5GFX& gfx, bool digitsOnly = false);
     void drawDateModal(M5GFX& gfx, bool digitsOnly = false);
 
@@ -134,7 +145,8 @@ private:
     bool stepArrow(uint8_t button); // time/date arrow: steps the matching field, returns true if changed
 
     // ---- helpers ----
-    void gotoPage(Page page);
+    void gotoPage(Page page, int systemPage = 0);
+    bool moveSystemPage(int direction);
     void flushContentGrayscale();
     void flushRow(const SWSettings::RowRect& r);
     void noteInteraction();

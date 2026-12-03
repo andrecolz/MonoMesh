@@ -9,6 +9,7 @@
 #include "views/view_nodes.h"
 #include "views/view_map.h"
 #include "views/view_settings.h"
+#include "views/settings_widgets.h"
 #include <esp_log.h>
 #include <cctype>
 
@@ -109,7 +110,7 @@ void UIEngine::setView(int viewIndex) {
 bool UIEngine::scrollCurrentView(int8_t direction) {
     // While the keyboard or an overlay is on screen the physical buttons must not move the view
     // underneath it: the overlay is what the user is looking at.
-    if (_quickMenuOpen || _keyboardOpen || _funcDrawerOpen) return false;
+    if (_quickMenuOpen || _keyboardOpen || _funcDrawerOpen || _meshTimePopupOpen) return false;
     if (_currentViewIndex < 0 || _currentViewIndex >= (int)_views.size()) return false;
     return _views[_currentViewIndex]->scrollPage(direction);
 }
@@ -189,11 +190,18 @@ void UIEngine::update() {
         _needsFullRedraw = true;
     }
 
+    auto& mesh = MeshService::getInstance();
+    const bool showMeshTime = mesh.getPendingMeshTime() && !_keyboardOpen && !_quickMenuOpen && !_funcDrawerOpen;
+    if (showMeshTime != _meshTimePopupOpen) {
+        _meshTimePopupOpen = showMeshTime;
+        _needsFullRedraw = true;
+    }
+
     // Update current active view. Skipped while the function drawer is up (the panel covers the
     // whole content area, and a view that repaints itself asynchronously (the map's settle pass)
     // would otherwise draw over it), while the alarm popup owns the screen, and while the quick menu
     // is open (same overlay-owns-the-panel rule: the map used to paint over the menu).
-    if (!_funcDrawerOpen && !_alarmPopupOpen && !_quickMenuOpen && _currentViewIndex >= 0 &&
+    if (!_funcDrawerOpen && !_alarmPopupOpen && !_meshTimePopupOpen && !_quickMenuOpen && _currentViewIndex >= 0 &&
         _currentViewIndex < (int)_views.size()) {
         _views[_currentViewIndex]->update();
     }
@@ -232,6 +240,16 @@ void UIEngine::update() {
         // consuming the rest of the gesture after the dismissal (see handleAlarmPopupTouch).
         if (_alarmPopupOpen || _alarmPopupSwallow) {
             handleAlarmPopupTouch(ev);
+            return;
+        }
+
+        if (_meshTimePopupOpen) {
+            if (ev.type == TouchEventType::Click &&
+                (SWSettings::confirmHitOk(ev) || SWSettings::confirmHitCancel(ev))) {
+                mesh.resolveMeshTime(SWSettings::confirmHitOk(ev));
+                _meshTimePopupOpen = false;
+                requestFullRefresh();
+            }
             return;
         }
 
@@ -346,6 +364,15 @@ void UIEngine::render() {
 
         if (_funcDrawerOpen) {
             drawFuncDrawer(gfx);
+        }
+
+        if (_meshTimePopupOpen) {
+            const time_t proposed = MeshService::getInstance().getPendingMeshTime();
+            struct tm date = {};
+            gmtime_r(&proposed, &date);
+            char description[64];
+            strftime(description, sizeof(description), "Apply mesh time?\n%Y-%m-%d %H:%M UTC", &date);
+            SWSettings::confirmModal(gfx, "CLOCK CORRECTION", description);
         }
 
         if (_alarmPopupOpen) {
@@ -584,25 +611,19 @@ void UIEngine::drawNavBar(M5GFX& gfx) {
     // Height: 70 px (Y: 730..799)
     gfx.fillRect(0, 730, 480, 70, TFT_WHITE);
 
-    // 4 Direct App Buttons across 480 px width:
-    // startX = 10, itemW = 110, gap = 6 -> 10 + 4*110 + 3*6 = 468 px
-    int startX = 10;
-    int itemW = 110;
-    int gap = 6;
-
     for (size_t i = 0; i < NUM_NAV_ITEMS; ++i) {
         const int viewIndex = _navHistory[i];
         bool isActive = (viewIndex == _currentViewIndex);
 
-        int bx = startX + i * (itemW + gap);
+        const int bx = navItemX(i);
         // The tab we are on is drawn inverted (black background, white icon) so the current view is
         // obvious at a glance.
         const uint16_t bg = isActive ? TFT_BLACK : TFT_WHITE;
         const uint16_t fg = isActive ? TFT_WHITE : TFT_BLACK;
-        gfx.drawRoundRect(bx, 730, itemW, 62, 5, TFT_BLACK);
-        gfx.fillRoundRect(bx + 1, 731, itemW - 2, 60, 4, bg);
+        gfx.drawRoundRect(bx, 730, NAV_ITEM_WIDTH, 62, 5, TFT_BLACK);
+        gfx.fillRoundRect(bx + 1, 731, NAV_ITEM_WIDTH - 2, 60, 4, bg);
 
-        int cx = bx + itemW / 2;
+        int cx = bx + NAV_ITEM_WIDTH / 2;
         int cy = 761;
         drawNavIcon(gfx, viewIndex, cx, cy, fg, bg);
     }
@@ -611,13 +632,9 @@ void UIEngine::drawNavBar(M5GFX& gfx) {
 bool UIEngine::handleNavBarTouch(const TouchEvent& ev) {
     if (ev.type != TouchEventType::Click && ev.type != TouchEventType::Up) return false;
 
-    int startX = 10;
-    int itemW = 110;
-    int gap = 6;
-
     for (size_t i = 0; i < NUM_NAV_ITEMS; ++i) {
-        int bx = startX + i * (itemW + gap);
-        if (ev.x >= bx && ev.x <= bx + itemW) {
+        const int bx = navItemX(i);
+        if (ev.x >= bx && ev.x < bx + NAV_ITEM_WIDTH) {
             int target = _navHistory[i];
             if (target == _currentViewIndex) {
                 // Tapping the tab of the view already on screen returns to its root page (chat

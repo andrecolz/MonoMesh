@@ -372,11 +372,15 @@ void ViewCalc::clearAll() {
 
 void ViewCalc::equals() {
     if (_showingResult) return;
-    if (!Calc::isComplete(_expr)) return; // half-typed expression: '=' does nothing
-
-    // Auto-close the groups left open, like phone calculators do.
-    int depth = Calc::openParens(_expr);
-    while (depth-- > 0 && _expr.size() < MAX_EXPR) _expr += ')';
+    std::string completed = _expr;
+    int depth = Calc::openParens(completed);
+    if (depth > 0) {
+        const char last = completed.back();
+        if ((last < '0' || last > '9') && last != ')' && last != '%') return;
+    }
+    while (depth-- > 0 && completed.size() < MAX_EXPR) completed += ')';
+    if (!Calc::isComplete(completed)) return;
+    _expr = completed;
 
     const std::string shown = _expr;
     const Calc::EvalResult result = Calc::evaluate(_expr);

@@ -60,6 +60,9 @@ M5Burner*.zip
 HANDOFF_PROMPT.md
 README_INTERNAL.md
 
+# --- Studi locali di interfaccia ---
+/mockups/
+
 # --- Editor e sistema operativo ---
 .vscode/
 .idea/

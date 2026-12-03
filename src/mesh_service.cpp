@@ -424,6 +424,8 @@ bool MeshService::init() {
             ESP_LOGW(TAG, "Stored short name was empty, keeping '%s'", _localShortName);
         }
         _frequency = cfg.frequency;
+        _radioRegion = cfg.radioRegion;
+        _frequencySlot = cfg.frequencySlot;
         _txPower = cfg.txPower;
         _modemPreset = static_cast<ModemPreset>(cfg.modemPreset);
         _hopLimit = cfg.hopLimit;
@@ -508,7 +510,11 @@ bool MeshService::init() {
     _radio = new SX1262(_radioModule);
 
     // Initial begin with loaded parameters
-    int state = _radio->begin(_frequency, 250.0, 11, 5, 0x2B, _txPower, 16, 3.0, true);
+    const auto modem = modemParameters(_modemPreset);
+    const RadioBand* initialBand = radioBand(_radioRegion);
+    if (initialBand && _txPower > initialBand->maxPowerDbm) _txPower = initialBand->maxPowerDbm;
+    int state = _radio->begin(_frequency, modem.bandwidthKHz, modem.spreadingFactor, modem.codingRate,
+                              0x2B, _txPower, 16, 3.0, true);
     if (state != RADIOLIB_ERR_NONE) {
         ESP_LOGE(TAG, "SX1262 Radio init failed with code: %d", state);
         return false;
@@ -517,9 +523,6 @@ bool MeshService::init() {
     _radio->setDio2AsRfSwitch(true);
     _radio->setCurrentLimit(140.0);
     _radio->setPacketReceivedAction(onRadioDio1Action);
-
-    // Apply loaded modem preset (bandwidth, SF, CR)
-    setModemPreset(_modemPreset);
 
     state = _radio->startReceive();
     if (state != RADIOLIB_ERR_NONE) {
@@ -653,6 +656,9 @@ bool MeshService::init() {
     // refreshes that block the main loop. Protocol handling stays in the main loop (core 1).
     _rxQueue = xQueueCreate(8, sizeof(RadioRxFrame));
     _radioMutex = xSemaphoreCreateMutex();
+    _txQueue = xQueueCreate(TX_QUEUE_DEPTH, sizeof(RadioTxFrame));
+    _txResults = xQueueCreate(TX_QUEUE_DEPTH, sizeof(RadioTxResult));
+    for (size_t len = 1; len < 256; ++len) _txAirtimeByLength[len] = _radio->getTimeOnAir(len);
     if (_rxQueue && _radioMutex && _radioReady) {
         if (xTaskCreatePinnedToCore(radioTaskEntry, "meshRadio", 4096, this, 4, &_radioTask, 0) == pdPASS) {
             s_radioTaskHandle = _radioTask;
@@ -665,14 +671,10 @@ bool MeshService::init() {
     return true;
 }
 
-void MeshService::recordAirtimeTx(size_t packetLen) {
-    if (_radio) {
-        uint32_t toaUs = _radio->getTimeOnAir(packetLen);
-        _accumulatedTxUs += toaUs;
-        // Rolling-hour budget for the duty-cycle limiter (see canTransmit()).
-        _txAirtimeUs[_airtimeBucketIndex] += toaUs;
-        _hourlyAirtimeUs += toaUs;
-    }
+void MeshService::recordAirtimeTx(uint32_t toaUs) {
+    _accumulatedTxUs += toaUs;
+    _txAirtimeUs[_airtimeBucketIndex] += toaUs;
+    _hourlyAirtimeUs += toaUs;
 }
 
 // Advance (and expire) the one-minute buckets. Usually one step, but a millis() gap (long e-paper
@@ -705,20 +707,30 @@ void MeshService::rotateAirtimeBuckets(uint32_t now) {
 // EU868 (869.40-869.65 MHz) and EU433 are limited to 10% of a rolling hour by ETSI EN 300 220.
 // The other regions we support have no software duty-cycle limit.
 uint8_t MeshService::getRegionDutyCyclePct() const {
-    if (fabsf(_frequency - 869.525f) < 0.05f) return 10;
-    if (fabsf(_frequency - 433.175f) < 0.05f) return 10;
-    return 0;
+    const RadioBand* band = radioBand(_radioRegion);
+    return band ? band->dutyCyclePct : 0;
 }
 
 uint8_t MeshService::getEffectiveDutyCyclePct() const {
-    return (_dutyCyclePct == 0) ? getRegionDutyCyclePct() : _dutyCyclePct;
+    const uint8_t regional = getRegionDutyCyclePct();
+    if (_dutyCyclePct == 0 || (regional && _dutyCyclePct > regional)) return regional;
+    return _dutyCyclePct;
 }
 
 float MeshService::getHourlyAirtimePct() const {
     return (float)((double)_hourlyAirtimeUs / (3600.0 * 1000000.0) * 100.0);
 }
 
+bool MeshService::isRadioFrequencyValid() const {
+    const RadioBand* band = radioBand(_radioRegion);
+    const float halfBw = modemParameters(_modemPreset).bandwidthKHz / 2000.0f;
+    return band && _frequency - halfBw >= 868.0f && _frequency + halfBw <= 923.0f &&
+           _frequency - halfBw >= band->startKHz / 1000.0f &&
+           _frequency + halfBw <= band->endKHz / 1000.0f;
+}
+
 bool MeshService::canTransmit() const {
+    if (!isRadioFrequencyValid()) return false;
     const uint8_t pct = getEffectiveDutyCyclePct();
     if (pct == 0 || pct >= 100) return true;
     const uint64_t budgetUs = (uint64_t)(3600ULL * 1000000ULL) * pct / 100ULL;
@@ -752,14 +764,11 @@ void MeshService::processAckQueue() {
     if (!canTransmit()) return;
     uint32_t now = millis();
     for (auto it = _pendingAcks.begin(); it != _pendingAcks.end(); ) {
-        if (now - it->lastSentMillis >= it->timeoutMs) {
+        if (!it->retryQueued && now - it->lastSentMillis >= it->timeoutMs) {
             if (it->retriesLeft > 0) {
-                it->retriesLeft--;
-                it->lastSentMillis = now;
-                it->timeoutMs = (uint32_t)(it->timeoutMs * 1.4f);
-                ESP_LOGI(TAG, "Retrying unacked DM 0x%08x to !%08x (%u retries left)",
-                         (unsigned)it->packetId, (unsigned)it->toNode, (unsigned)it->retriesLeft);
-                transmitRaw(it->rawPacket, it->rawPacketLen);
+                if (!it->retryQueued) {
+                    it->retryQueued = transmitRaw(it->rawPacket, it->rawPacketLen, true);
+                }
                 ++it;
             } else {
                 ESP_LOGW(TAG, "DM packet 0x%08x to !%08x failed after max retries",
@@ -827,7 +836,32 @@ void MeshService::radioTaskLoop() {
         if (!lockRadio(200)) continue;
         // Re-check under the lock: suspendRadio() may have parked the chip after the check above,
         // and touching the SPI bus of a sleeping SX1262 would read garbage (and re-arm it in RX).
-        if (!_radioSuspended && _radioReady) moveRadioFramesToQueue(4);
+        if (!_radioSuspended && _radioReady) {
+            moveRadioFramesToQueue(4);
+            RadioTxFrame frame;
+            if (_txQueue && _txResults && xQueueReceive(_txQueue, &frame, 0) == pdTRUE) {
+                MeshtasticHeader header;
+                memcpy(&header, frame.data, sizeof(header));
+                int16_t status = _radio->standby();
+                if (status == RADIOLIB_ERR_NONE) status = _radio->startTransmit(frame.data, frame.len);
+                if (status == RADIOLIB_ERR_NONE) {
+                    const uint32_t deadline = millis() + 5 + frame.airtimeUs / 200;
+                    uint16_t flags;
+                    do {
+                        vTaskDelay(1);
+                        flags = _radio->getIrqFlags();
+                    } while (!(flags & (RADIOLIB_SX126X_IRQ_TX_DONE | RADIOLIB_SX126X_IRQ_TIMEOUT)) &&
+                             (int32_t)(millis() - deadline) < 0);
+                    const int16_t finish = _radio->finishTransmit();
+                    status = (flags & RADIOLIB_SX126X_IRQ_TX_DONE) ? finish : RADIOLIB_ERR_TX_TIMEOUT;
+                }
+                _radio->clearIrqFlags(RADIOLIB_SX126X_IRQ_ALL);
+                const int receiveStatus = _radio->startReceive();
+                if (receiveStatus != RADIOLIB_ERR_NONE) ESP_LOGW(TAG, "Resume RX failed (%d)", receiveStatus);
+                const RadioTxResult result = {header.id, header.from, status, frame.retry};
+                xQueueSend(_txResults, &result, 0);
+            }
+        }
         unlockRadio();
     }
 }
@@ -891,7 +925,7 @@ bool MeshService::hasPendingRadioWork() {
         // radio is idle here, so report pending work and let the caller retry.
         return true;
     }
-    bool pending = (_radio->getIrqFlags() & RADIOLIB_SX126X_IRQ_RX_DONE) != 0;
+    bool pending = (_txQueue && uxQueueMessagesWaiting(_txQueue) != 0) || (_radio->getIrqFlags() & RADIOLIB_SX126X_IRQ_RX_DONE) != 0;
     xSemaphoreGive(_radioMutex);
     return pending;
 }
@@ -988,6 +1022,7 @@ void MeshService::queueOpaqueRelay(const uint8_t* payload, size_t len, uint32_t 
 }
 
 void MeshService::update() {
+    processTxResults();
     uint32_t now = millis();
 
     // Keep the node list ordered by most recent activity (local node stays on top)
@@ -1012,19 +1047,18 @@ void MeshService::update() {
         }
     }
 
-    // 0. Airtime and Queue updates
+    // Apply pending tuning before the queues can transmit on the old frequency.
     updateAirtimeMetrics();
-    processRelayQueue();
-    processAckQueue();
-    processDeferredSends();
-
-    // A radio reconfiguration that lost the mutex race (a TX holds it for the whole airtime) is
-    // retried here, so the chip can never stay on a different frequency/preset than the settings.
     if (_radioConfigDirty && applyRadioConfig()) {
         _radioConfigDirty = false;
         ESP_LOGI(TAG, "Pending radio config applied (%.3f MHz, %s)", _frequency,
                  getPresetCanonicalName(_modemPreset));
         broadcastNodeInfo(false);
+    }
+    if (!_radioConfigDirty) {
+        processRelayQueue();
+        processAckQueue();
+        processDeferredSends();
     }
 
     // Reset activity flags after 2 seconds
@@ -1228,7 +1262,7 @@ void MeshService::processPacket(uint8_t* payload, size_t len, float snr, float r
             }
         }
         if (found) {
-            StorageManager::getInstance().updateChatMessageAck(id);
+            StorageManager::getInstance().updateChatMessageAck(id, UINT32_MAX);
             UIEngine::getInstance().requestFullRefresh();
         }
         return;
@@ -1328,7 +1362,7 @@ void MeshService::processPacket(uint8_t* payload, size_t len, float snr, float r
 
             if (hdr->channel == getChannelHash()) addCandidate(_primaryPsk, _primaryPskLen);
             for (const auto& ch : _secondaryChannels) {
-                if (ch.enabled && ch.pskLen > 0 && hdr->channel == getChannelHashFor(ch.name, ch.psk, ch.pskLen)) {
+                if (ch.enabled && hdr->channel == getChannelHashFor(ch.name, ch.psk, ch.pskLen)) {
                     addCandidate(ch.psk, ch.pskLen);
                 }
             }
@@ -1673,7 +1707,16 @@ void MeshService::handleDecryptedData(uint32_t from, uint32_t to, uint32_t id, c
         msg.isFailed = false;
 
         formatClockLabel(msg.timeStr, sizeof(msg.timeStr));
-        strncpy(msg.channelPreset, getPresetName(_modemPreset), sizeof(msg.channelPreset) - 1);
+        const char* label = getPresetName(_modemPreset);
+        for (const auto& channel : _secondaryChannels) {
+            if (channel.enabled && chanKeyLen == channel.pskLen &&
+                (!chanKeyLen || (chanKey && !memcmp(chanKey, channel.psk, chanKeyLen))) &&
+                chanHash == getChannelHashFor(channel.name, channel.psk, channel.pskLen)) {
+                label = channel.name;
+                break;
+            }
+        }
+        strncpy(msg.channelPreset, label, sizeof(msg.channelPreset) - 1);
         msg.seq = ++_globalMsgSeq;
 
         const MeshNode* node = findNode(from);
@@ -2323,12 +2366,38 @@ uint32_t MeshService::currentEpoch() const {
     return _epochCacheValue;
 }
 
+void MeshService::resolveMeshTime(bool accept) {
+    if (!_pendingMeshTime) return;
+    if (accept && _meshTimeSync) {
+        const uint32_t elapsedSeconds = (millis() - _meshTimeOfferedAt) / 1000;
+        BSP::getInstance().syncRtcFromUnix(_pendingMeshTime + elapsedSeconds, _timezoneOffset);
+        _epochCacheMillis = 0;
+    }
+    _pendingMeshTime = 0;
+    _meshTimeDecisionAt = millis();
+    if (!_meshTimeDecisionAt) _meshTimeDecisionAt = UINT32_MAX;
+}
+
 void MeshService::maybeSyncRtcFromMesh(uint32_t unixUtc) {
+    if (unixUtc < 1700000000UL || unixUtc >= 4102444800UL) return;
     if (!_meshTimeSync) {
         ESP_LOGD(TAG, "RTC sync from mesh disabled - ignoring timestamp %u", (unsigned)unixUtc);
         return;
     }
-    BSP::getInstance().syncRtcFromUnix(unixUtc, _timezoneOffset);
+    BSP& bsp = BSP::getInstance();
+    if (bsp.isRtcValid()) {
+        const uint32_t current = bsp.getRtcUnix();
+        const int64_t difference = (int64_t)unixUtc - current;
+        if (difference > 2 || difference < -2) {
+            const uint32_t now = millis();
+            if (!_pendingMeshTime && (!_meshTimeDecisionAt || now - _meshTimeDecisionAt >= 600000)) {
+                _pendingMeshTime = unixUtc;
+                _meshTimeOfferedAt = now;
+            }
+            return;
+        }
+    }
+    bsp.syncRtcFromUnix(unixUtc, _timezoneOffset);
     _epochCacheMillis = 0; // the clock just jumped, refresh the cache
 }
 
@@ -2404,6 +2473,7 @@ void MeshService::setTimezoneOffset(int8_t hours) {
 }
 
 void MeshService::setMeshTimeSync(bool en) {
+    if (!en) _pendingMeshTime = 0;
     _meshTimeSync = en;
     ESP_LOGI(TAG, "Mesh time sync %s", en ? "enabled" : "disabled");
     // Persistence is left to the caller (debounced by the settings screen).
@@ -2542,6 +2612,10 @@ std::vector<std::string> MeshService::getActiveBroadcastPresets() const {
     std::vector<std::string> presets;
     std::string curPreset = getPresetName(_modemPreset);
     presets.push_back(curPreset);
+    for (const auto& channel : _secondaryChannels) {
+        if (channel.enabled && std::find(presets.begin(), presets.end(), channel.name) == presets.end())
+            presets.emplace_back(channel.name);
+    }
 
     for (const auto& msg : _broadcastMessages) {
         if (msg.channelPreset[0] != '\0' && msg.channelPreset != curPreset) {
@@ -2612,63 +2686,69 @@ void MeshService::markMessagesRead() {
     for (auto& m : _directMessages) m.isRead = true;
 }
 
-bool MeshService::transmitRaw(const uint8_t* buf, size_t len, bool bypassDutyCycle) {
-    if (!_radioReady || !_radio) return false;
-    // Defensive: in the CLOCK power mode the SX1262 is parked in sleep with its rail on; touching the
-    // SPI bus then would only push garbage to an unconfigured chip. Today no TX path runs in that
-    // mode, but the invariant is cheap to state.
-    if (_radioSuspended) return false;
-    // 255 is the hard on-air limit (RadioLib rejects more: the SX1262 length field is 8 bit).
-    if (len < sizeof(MeshtasticHeader) || len > 255) {
-        ESP_LOGE(TAG, "Frame of %u bytes not transmittable (limit 255)", (unsigned)len);
+bool MeshService::transmitRaw(const uint8_t* buf, size_t len, bool retry) {
+    if (!_radioTask || !_txQueue || !_txResults || _radioSuspended || _radioConfigDirty ||
+        !canTransmit() || len < sizeof(MeshtasticHeader) || len > 255 ||
+        _outstandingTx >= TX_QUEUE_DEPTH) return false;
+
+    const uint8_t limit = getEffectiveDutyCyclePct();
+    const uint32_t airtime = _txAirtimeByLength[len];
+    if (limit > 0 && limit < 100 && _hourlyAirtimeUs + airtime > 3600000000ULL * limit / 100) {
         return false;
     }
 
-    // Duty-cycle limiter: it stops automatic traffic (periodic broadcasts, relays, retries and the
-    // queue processors, which check it up front so no retry is burned) and explicit user messages,
-    // whose text is preserved by the callers. ACKs and protocol replies bypass it (see sendAck).
-    if (!bypassDutyCycle && !canTransmit()) {
-        ESP_LOGW(TAG, "TX blocked by duty cycle: %.2f%% of the hour already used (limit %u%%; set duty to 100%% to override)",
-                 (double)getHourlyAirtimePct(), (unsigned)getEffectiveDutyCyclePct());
-        return false;
-    }
+    RadioTxFrame frame = {};
+    memcpy(frame.data, buf, len);
+    frame.data[15] = (uint8_t)(_localNodeNum & 0xFF);
+    frame.len = len;
+    frame.airtimeUs = airtime;
+    frame.retry = retry;
+    if (xQueueSend(_txQueue, &frame, 0) != pdTRUE) return false;
 
-    // Every transmission carries our last node-number byte in relay_node, matching official firmware
-    uint8_t txBuf[256];
-    memcpy(txBuf, buf, len);
-    txBuf[15] = (uint8_t)(_localNodeNum & 0xFF);
-
+    ++_outstandingTx;
+    recordAirtimeTx(airtime);
     _txActive = true;
     _txActivityTimer = millis();
-
     BSP::getInstance().setLedTxActivity(80);
-
-    // Transmit under the radio mutex: the core-0 task must not touch the SPI while we do.
-    int state = RADIOLIB_ERR_UNKNOWN;
-    if (lockRadio(500)) {
-        recordAirtimeTx(len);
-        _radio->standby();
-        state = _radio->transmit(txBuf, len);
-        // A completed TX pulses DIO1 for TX_DONE: clear the radio IRQs before re-arming the receiver,
-        // otherwise a read could return our own packet out of the shared FIFO.
-        _radio->clearIrqFlags(RADIOLIB_SX126X_IRQ_ALL);
-        _radio->startReceive();
-        unlockRadio();
-    } else {
-        ESP_LOGE(TAG, "Radio mutex timeout, packet not transmitted");
-    }
-
-    if (state != RADIOLIB_ERR_NONE) {
-        ESP_LOGE(TAG, "TX failed with code: %d", state);
-        _lastTxErrorCode = (uint32_t)state;
-        _lastTxErrorMillis = millis();
-        return false;
-    }
-
-    _txTotal++;
-    _lastTxMillis = millis();
-    ESP_LOGI(TAG, "TX transmitted %u bytes successfully (chHash 0x%02x)", (unsigned)len, (unsigned)txBuf[13]);
+    xTaskNotifyGive(_radioTask);
     return true;
+}
+
+void MeshService::processTxResults() {
+    RadioTxResult result;
+    while (_txResults && xQueueReceive(_txResults, &result, 0) == pdTRUE) {
+        --_outstandingTx;
+        if (result.status == RADIOLIB_ERR_NONE) {
+            ++_txTotal;
+            _lastTxMillis = millis();
+        } else {
+            _lastTxErrorCode = (uint32_t)result.status;
+            _lastTxErrorMillis = millis();
+            ESP_LOGW(TAG, "TX failed for 0x%08x (%d)", (unsigned)result.id, result.status);
+        }
+        if (result.sender != _localNodeNum) continue;
+        if (result.retry) {
+            for (auto& pending : _pendingAcks) {
+                if (pending.packetId != result.id) continue;
+                pending.retryQueued = false;
+                pending.lastSentMillis = millis();
+                if (result.status == RADIOLIB_ERR_NONE) {
+                    --pending.retriesLeft;
+                    pending.timeoutMs = (uint32_t)(pending.timeoutMs * 1.4f);
+                }
+                break;
+            }
+        } else if (result.status != RADIOLIB_ERR_NONE) {
+            markMessageFailed(result.id, "radio TX failed");
+        } else {
+            for (auto& pending : _pendingAcks) {
+                if (pending.packetId == result.id) {
+                    pending.retryQueued = false;
+                    pending.lastSentMillis = millis();
+                }
+            }
+        }
+    }
 }
 
 // Generic outbound packet builder: Protobuf Data -> encrypt (PKI or channel) -> header -> radio
@@ -2785,7 +2865,8 @@ bool MeshService::sendDataPacket(uint32_t dest, uint32_t portnum, const uint8_t*
     if (packetIdOut) *packetIdOut = pktId;
     if (usedPkiOut) *usedPkiOut = usePki;
 
-    return transmitRaw(packet, totalLen, bypassDutyCycle);
+    (void)bypassDutyCycle;
+    return transmitRaw(packet, totalLen);
 }
 
 bool MeshService::sendBroadcastMessage(const char* text, const char* channelName) {
@@ -2806,21 +2887,15 @@ bool MeshService::sendBroadcastMessage(const char* text, const char* channelName
         presetName = channelName;
         bool found = false;
         for (const auto& ch : _secondaryChannels) {
-            if (ch.enabled && ch.pskLen > 0 && strcmp(ch.name, channelName) == 0) {
+            if (ch.enabled && strcmp(ch.name, channelName) == 0) {
                 encKey = ch.psk;
                 encKeyLen = ch.pskLen;
                 found = true;
                 break;
             }
         }
-        // Unknown label: keep the primary channel crypto but tag the message with the label
-        if (!found) {
-            encKey = getTxChannelKey();
-            encKeyLen = getTxChannelKeyLen();
-            chanHash = getTxChannelHash();
-        } else {
-            chanHash = getChannelHashFor(channelName, encKey, encKeyLen);
-        }
+        if (!found) return false;
+        chanHash = getChannelHashFor(channelName, encKey, encKeyLen);
     }
 
     // Encrypt directly so secondary channels can be used (sendDataPacket only handles the primary)
@@ -2982,6 +3057,7 @@ bool MeshService::sendDirectMessage(uint32_t toNode, const char* text) {
     else if (_modemPreset == ModemPreset::LongModerate || _modemPreset == ModemPreset::LongFast) baseTimeoutMs = 12000;
     pa.timeoutMs = baseTimeoutMs;
     pa.lastSentMillis = millis();
+    pa.retryQueued = true;
     if (rawLen > sizeof(pa.rawPacket)) {
         // Never copy more than the retry buffer holds: this silently corrupted the heap before
         ESP_LOGE(TAG, "DM frame too large for retry buffer (%u > %u), not queued for ACK",
@@ -3863,6 +3939,7 @@ void MeshService::processDeferredSends() {
                                     pa.rawPacketLen = rawLen;
                                 }
                                 pa.retriesLeft = 3;
+                                pa.retryQueued = true;
                                 pa.lastSentMillis = millis();
                                 break;
                             }
@@ -3928,7 +4005,52 @@ const char* MeshService::getPrimaryChannelName() const {
     return getPresetCanonicalName(_modemPreset);
 }
 
+bool MeshService::saveSecondaryChannel(size_t index, ChannelConfig channel) {
+    channel.name[sizeof(channel.name) - 1] = '\0';
+    if (index >= 7 || index > _secondaryChannels.size() || !channel.name[0] ||
+        (channel.pskLen != 0 && channel.pskLen != 16 && channel.pskLen != 32)) return false;
+    for (const char* ch = channel.name; *ch; ++ch) {
+        if (*ch == ',' || (unsigned char)*ch < 32) return false;
+    }
+    if (!strcmp(channel.name, getPrimaryChannelName())) return false;
+    for (int preset = 0; preset < 7; ++preset) {
+        const auto modem = static_cast<ModemPreset>(preset);
+        if (!strcmp(channel.name, getPresetName(modem)) ||
+            !strcmp(channel.name, getPresetCanonicalName(modem))) return false;
+    }
+    for (size_t i = 0; i < _secondaryChannels.size(); ++i) {
+        if (i != index && !strcmp(_secondaryChannels[i].name, channel.name)) return false;
+    }
+    channel.channelHash = getChannelHashFor(channel.name, channel.psk, channel.pskLen);
+    if (index == _secondaryChannels.size()) _secondaryChannels.push_back(channel);
+    else _secondaryChannels[index] = channel;
+    saveConfig(false);
+    return true;
+}
+
+void MeshService::removeSecondaryChannel(size_t index) {
+    if (index >= _secondaryChannels.size()) return;
+    _secondaryChannels.erase(_secondaryChannels.begin() + index);
+    saveConfig(false);
+}
+
+bool MeshService::restoreSecondaryChannels() {
+    std::vector<ChannelConfig> channels;
+    if (!StorageManager::getInstance().loadSecondaryChannelBackup(channels)) return false;
+    for (auto& channel : channels)
+        channel.channelHash = getChannelHashFor(channel.name, channel.psk, channel.pskLen);
+    _secondaryChannels.swap(channels);
+    saveConfig(false);
+    return true;
+}
+
 void MeshService::setPrimaryChannelName(const char* name) {
+    for (const auto& channel : _secondaryChannels) {
+        if (name && !strncmp(name, channel.name, sizeof(_primaryChannelName) - 1)) {
+            ESP_LOGW(TAG, "Primary channel name conflicts with a secondary channel");
+            return;
+        }
+    }
     memset(_primaryChannelName, 0, sizeof(_primaryChannelName));
     if (name && strlen(name) > 0) {
         strncpy(_primaryChannelName, name, sizeof(_primaryChannelName) - 1);
@@ -3973,7 +4095,7 @@ bool MeshService::isTxChannelAdapted() const {
 bool MeshService::isForeignChannelHash(uint8_t hash) const {
     if (hash == 0) return true; // PKI pseudo-channel, never a primary broadcast channel
     for (const auto& ch : _secondaryChannels) {
-        if (ch.enabled && ch.pskLen > 0 && hash == getChannelHashFor(ch.name, ch.psk, ch.pskLen)) return true;
+        if (ch.enabled && hash == getChannelHashFor(ch.name, ch.psk, ch.pskLen)) return true;
     }
     return false;
 }
@@ -4062,6 +4184,8 @@ void MeshService::setLocalName(const char* longName, const char* shortName) {
 void MeshService::setTxPower(int8_t powerDbm) {
     if (powerDbm < -3) powerDbm = -3;   // SX1262 output range
     if (powerDbm > 22) powerDbm = 22;
+    const RadioBand* band = radioBand(_radioRegion);
+    if (band && powerDbm > band->maxPowerDbm) powerDbm = band->maxPowerDbm;
     _txPower = powerDbm;
     if (!_radio) return;
     if (!applyRadioConfig()) {
@@ -4072,14 +4196,26 @@ void MeshService::setTxPower(int8_t powerDbm) {
     }
 }
 
-void MeshService::setFrequency(float freqMhz) {
-    _frequency = freqMhz;
+void MeshService::setRadioRegion(RadioRegion region) {
+    const RadioBand* band = radioBand(region);
+    if (!band || region == _radioRegion) return;
+    _radioRegion = region;
+    if (_txPower > band->maxPowerDbm) _txPower = band->maxPowerDbm;
+    setFrequencySlot(nearestFrequencySlot(region, _modemPreset, band->legacyKHz / 1000.0f));
+}
+
+void MeshService::setFrequencySlot(uint16_t slot) {
+    const float frequency = frequencyForSlot(_radioRegion, _modemPreset, slot);
+    if (frequency == 0) return;
+    _frequencySlot = slot;
+    _frequency = frequency;
     if (!_radio) return;
     if (!applyRadioConfig()) {
         _radioConfigDirty = true;
-        ESP_LOGW(TAG, "Radio busy: frequency %.3f MHz pending, will retry", _frequency);
+        ESP_LOGW(TAG, "Frequency slot %u (%.4f MHz) pending, will retry", (unsigned)slot, _frequency);
     } else {
         _radioConfigDirty = false;
+        ESP_LOGI(TAG, "Frequency slot %u applied (%.4f MHz)", (unsigned)slot, _frequency);
     }
 }
 
@@ -4090,6 +4226,11 @@ void MeshService::setHopLimit(uint8_t hops) {
 }
 
 void MeshService::setModemPreset(ModemPreset preset) {
+    if (_frequencySlot != 0) {
+        const uint16_t lastSlot = frequencySlotCount(_radioRegion, preset);
+        if (_frequencySlot > lastSlot) _frequencySlot = lastSlot;
+        _frequency = frequencyForSlot(_radioRegion, preset, _frequencySlot);
+    }
     _modemPreset = preset;
     if (!_radio) return;
     // transmitRaw() holds _radioMutex for the whole airtime of a frame (up to ~2 s at LongFast), so a
@@ -4106,62 +4247,26 @@ void MeshService::setModemPreset(ModemPreset preset) {
     broadcastNodeInfo(false);
 }
 
-// Requires _radioMutex to be held by the caller.
-void MeshService::applyModemPresetLocked(ModemPreset preset) {
-    switch (preset) {
-        case ModemPreset::LongFast:
-            _radio->setBandwidth(250.0);
-            _radio->setSpreadingFactor(11);
-            _radio->setCodingRate(5);
-            break;
-        case ModemPreset::LongModerate:
-            _radio->setBandwidth(125.0);
-            _radio->setSpreadingFactor(11);
-            _radio->setCodingRate(8);
-            break;
-        case ModemPreset::LongSlow:
-            _radio->setBandwidth(125.0);
-            _radio->setSpreadingFactor(12);
-            _radio->setCodingRate(8);
-            break;
-        case ModemPreset::MediumSlow:
-            _radio->setBandwidth(250.0);
-            _radio->setSpreadingFactor(10);
-            _radio->setCodingRate(5);
-            break;
-        case ModemPreset::MediumFast:
-            _radio->setBandwidth(250.0);
-            _radio->setSpreadingFactor(9);
-            _radio->setCodingRate(5);
-            break;
-        case ModemPreset::ShortFast:
-            _radio->setBandwidth(250.0);
-            _radio->setSpreadingFactor(7);
-            _radio->setCodingRate(5);
-            break;
-        case ModemPreset::ShortSlow:
-            _radio->setBandwidth(125.0);
-            _radio->setSpreadingFactor(8);
-            _radio->setCodingRate(5);
-            break;
-    }
-}
-
 // Programs frequency, output power and modulation on the chip in one go. All three are retried
 // together: a partial reconfiguration (e.g. new frequency but old preset) would make the node deaf.
 bool MeshService::applyRadioConfig() {
-    if (!_radio) return false;
-    if (!lockRadio(300)) return false;
+    if (!_radio || _outstandingTx || !lockRadio(0)) return false;
     // A corrupted NVS/config.json must not reach the chip unclamped: RadioLib rejects out-of-range
     // values and, without these checks, the node would keep "succeeding" on the old configuration.
     int8_t pwr = _txPower;
     if (pwr < -3) pwr = -3;
     if (pwr > 22) pwr = 22;
+    const RadioBand* band = radioBand(_radioRegion);
+    if (band && pwr > band->maxPowerDbm) pwr = band->maxPowerDbm;
     int16_t st = _radio->setOutputPower(pwr);
     if (st == RADIOLIB_ERR_NONE) st = _radio->setFrequency(_frequency);
+    const auto modem = modemParameters(_modemPreset);
+    if (st == RADIOLIB_ERR_NONE) st = _radio->setBandwidth(modem.bandwidthKHz);
+    if (st == RADIOLIB_ERR_NONE) st = _radio->setSpreadingFactor(modem.spreadingFactor);
+    if (st == RADIOLIB_ERR_NONE) st = _radio->setCodingRate(modem.codingRate);
+    if (st == RADIOLIB_ERR_NONE) st = _radio->startReceive();
     if (st == RADIOLIB_ERR_NONE) {
-        applyModemPresetLocked(_modemPreset);
-        st = _radio->startReceive();
+        for (size_t len = 1; len < 256; ++len) _txAirtimeByLength[len] = _radio->getTimeOnAir(len);
     }
     unlockRadio();
     if (st != RADIOLIB_ERR_NONE) {
@@ -4202,6 +4307,8 @@ void MeshService::saveConfig(bool withNodes) {
     strncpy(cfg.longName, _localLongName, sizeof(cfg.longName) - 1);
     strncpy(cfg.shortName, _localShortName, sizeof(cfg.shortName) - 1);
     cfg.frequency = _frequency;
+    cfg.radioRegion = _radioRegion;
+    cfg.frequencySlot = _frequencySlot;
     cfg.txPower = _txPower;
     cfg.modemPreset = static_cast<uint8_t>(_modemPreset);
     cfg.hopLimit = _hopLimit;
@@ -4289,17 +4396,6 @@ const char* MeshService::getPresetName(ModemPreset preset) {
     }
 }
 
-const char* MeshService::getFrequencyRegionName(float freq) {
-    if (abs(freq - 869.525f) < 0.05f) return "EU_868";
-    if (abs(freq - 906.875f) < 0.05f) return "US_915";
-    if (abs(freq - 433.175f) < 0.05f) return "EU_433";
-    if (abs(freq - 920.800f) < 0.05f) return "JP_920";
-    if (abs(freq - 915.000f) < 0.05f) return "ANZ_915";
-    static char customBuf[32];
-    snprintf(customBuf, sizeof(customBuf), "%.3f MHz", freq);
-    return customBuf;
-}
-
 void MeshService::sendAck(uint32_t toNode, uint32_t originalPacketId) {
     // ACKs bypass the duty budget on purpose (they are protocol-critical), so a flood of spoofed
     // want_ack frames would make us transmit without any bound. Cap the rate: normal conversations
@@ -4369,7 +4465,7 @@ void MeshService::markMessageAcked(uint32_t id, uint32_t fromNode) {
         _pendingTracerouteId = 0;
     }
     if (found) {
-        StorageManager::getInstance().updateChatMessageAck(id);
+        StorageManager::getInstance().updateChatMessageAck(id, fromNode);
         UIEngine::getInstance().requestFullRefresh();
     }
 }

@@ -13,15 +13,8 @@ namespace MonoMesh {
 using namespace SWSettings;
 
 // ---------------------------------------------------------------- local tables
-static const float FREQ_VALUES[] = {869.525f, 906.875f, 433.175f, 920.800f, 915.000f};
-static const char* FREQ_LABELS[] = {
-    "EU868  (869.525 MHz)", "US915  (906.875 MHz)", "EU433  (433.175 MHz)",
-    "JP920  (920.800 MHz)", "ANZ915 (915.000 MHz)"
-};
-static constexpr int NUM_FREQ = 5;
-
-static const int8_t TX_POWERS[] = {14, 17, 20, 22};
-static constexpr int NUM_TX_POWERS = 4;
+static const int8_t TX_POWERS[] = {13, 14, 17, 20, 22};
+static constexpr int NUM_TX_POWERS = 5;
 
 static const int DUTY_VALUES[] = {0, 1, 5, 10, 25, 50, 100};
 static const char* DUTY_LABELS[] = {"REGION DEFAULT", "1 %", "5 %", "10 %", "25 %", "50 %", "100 % (OVERRIDE)"};
@@ -74,22 +67,30 @@ static const RowDef SYSTEM_ROWS[] = {
     {RowKind::Toggle, "Map dark theme"}, // 3
     {RowKind::Value, "Buzzer mode"},     // 4
     {RowKind::Value, "Clock face"},      // 5
-    {RowKind::Value, "Power button"},    // 6
-    {RowKind::Buttons3, "Low power"},    // 7
-    {RowKind::Action, "Reboot"},         // 8
-    {RowKind::Action, "Power off"}       // 9
+    {RowKind::Value, "Power button"}     // 6
 };
-static constexpr int SYSTEM_N = 10;
+static constexpr int SYSTEM_N = sizeof(SYSTEM_ROWS) / sizeof(SYSTEM_ROWS[0]);
 
 static const RowDef RADIO_ROWS[] = {
-    {RowKind::Value, "Region"},     // 0
-    {RowKind::Value, "Preset"},     // 1
-    {RowKind::Stepper, "TX power"}, // 2
-    {RowKind::Stepper, "Hop limit"},// 3
-    {RowKind::Value, "Duty cycle"}, // 4
-    {RowKind::Info, "Airtime 1h"}   // 5
+    {RowKind::Value, "Region"},         // 0
+    {RowKind::Value, "Preset"},         // 1
+    {RowKind::Value, "Frequency slot"}, // 2
+    {RowKind::Stepper, "TX power"},     // 3
+    {RowKind::Stepper, "Hop limit"},    // 4
+    {RowKind::Value, "Duty cycle"},     // 5
+    {RowKind::Info, "Airtime 1h"}       // 6
 };
-static constexpr int RADIO_N = 6;
+static constexpr int RADIO_N = 7;
+
+static constexpr int SLOT_BUTTON_Y = CONFIRM_Y + 120;
+static constexpr int SLOT_BUTTON_W = 80;
+static constexpr int SLOT_BUTTON_H = 48;
+static constexpr int SLOT_STEPS[] = {-10, -1, 1, 10};
+static constexpr int SLOT_STEP_COUNT = sizeof(SLOT_STEPS) / sizeof(SLOT_STEPS[0]);
+
+static constexpr int slotButtonX(int i) {
+    return CONFIRM_X + 19 + i * (SLOT_BUTTON_W + 14);
+}
 
 static const RowDef CHANNEL_ROWS[] = {
     {RowKind::Value, "Channel Ch0"},   // 0
@@ -98,9 +99,10 @@ static const RowDef CHANNEL_ROWS[] = {
     {RowKind::Info, "Learned hash"},   // 3
     {RowKind::Toggle, "PKI"},          // 4
     {RowKind::Value, "Node role"},     // 5
-    {RowKind::Action, "Regenerate keys + ID"} // 6
+    {RowKind::Action, "Regenerate keys + ID"}, // 6
+    {RowKind::Value, "Secondary channels"} // 7
 };
-static constexpr int CHANNEL_N = 7;
+static constexpr int CHANNEL_N = 8;
 
 static const RowDef NODE_ROWS[] = {
     {RowKind::Value, "Long name"},     // 0
@@ -273,10 +275,20 @@ void ViewSettings::update() {
 }
 
 bool ViewSettings::scrollPage(int8_t direction) {
-    if (_modal != Modal::None) return false; // the modal owns the screen
+    if (_modal == Modal::Select && _selTarget == SelectTarget::Region) {
+        const int pages = (RADIO_BAND_COUNT + 3) / 4;
+        const int next = _regionPage + (direction > 0 ? 1 : -1);
+        if (next >= 0 && next < pages) {
+            _regionPage = next;
+            drawPage(M5.Display);
+            drawModal(M5.Display);
+            flushContentGrayscale();
+        }
+        return true;
+    }
+    if (_modal != Modal::None || _dragRow >= 0) return false;
     if (direction == 0) return false;
-    // One category at a time, no wrap-around like the chat/node/alarm lists: at the edges the
-    // click is consumed. -1 from SYSTEM falls back to the category list (the back gesture's target).
+    if (moveSystemPage(direction)) return true;
     const int last = (int)Page::Count - 1;
     int p = (int)_page;
     if (direction > 0) {
@@ -286,7 +298,10 @@ bool ViewSettings::scrollPage(int8_t direction) {
         if (p <= 0) return true;
         --p;
     }
-    gotoPage((Page)p);
+    const auto target = static_cast<Page>(p);
+    const int systemPage = target == Page::System && direction < 0
+        ? layoutPagedRows(SYSTEM_ROWS, SYSTEM_N, 0) - 1 : 0;
+    gotoPage(target, systemPage);
     return true;
 }
 
@@ -299,12 +314,21 @@ bool ViewSettings::resetToRoot() {
 }
 
 // ---------------------------------------------------------------- navigation
-void ViewSettings::gotoPage(Page page) {
+bool ViewSettings::moveSystemPage(int direction) {
+    if (_page != Page::System) return false;
+    const int next = _systemPage + (direction > 0 ? 1 : -1);
+    if (next < 0 || next >= layoutPagedRows(SYSTEM_ROWS, SYSTEM_N, _systemPage)) return false;
+    gotoPage(Page::System, next);
+    return true;
+}
+
+void ViewSettings::gotoPage(Page page, int systemPage) {
     _page = page;
     _modal = Modal::None;
     _dragRow = -1;
     _arrowHeld = 0;
     if (page == Page::System) {
+        _systemPage = systemPage;
         _sliderBrightness = clampedFrontlight();
         _sliderVolume = BSP::getInstance().getBuzzerVolume();
     }
@@ -330,10 +354,13 @@ void ViewSettings::redrawRow(int rowIndex) {
     if (rowIndex < 0) return;
     drawPage(M5.Display, rowIndex);
     // Look up the row rect (tables are static, so this is a cheap linear walk).
-    RowRect rows[MAX_ROWS];
+    RowRect rows[SYSTEM_N > MAX_ROWS ? SYSTEM_N : MAX_ROWS];
     int n = 0;
     switch (_page) {
-        case Page::System: n = layoutRows(SYSTEM_ROWS, SYSTEM_N, rows); break;
+        case Page::System:
+            layoutPagedRows(SYSTEM_ROWS, SYSTEM_N, _systemPage, rows);
+            n = SYSTEM_N;
+            break;
         case Page::Radio: n = layoutRows(RADIO_ROWS, RADIO_N, rows); break;
         case Page::Channels: n = layoutRows(CHANNEL_ROWS, CHANNEL_N, rows); break;
         case Page::Node: n = layoutRows(NODE_ROWS, NODE_N, rows); break;
@@ -342,7 +369,7 @@ void ViewSettings::redrawRow(int rowIndex) {
         case Page::Storage: n = layoutRows(STORAGE_ROWS, STORAGE_N, rows); break;
         default: return;
     }
-    if (rowIndex < n) flushRow(rows[rowIndex]);
+    if (rowIndex < n && rows[rowIndex].h > 0) flushRow(rows[rowIndex]);
     noteInteraction();
 }
 
@@ -396,9 +423,17 @@ void ViewSettings::drawRoot(M5GFX& gfx, int onlyRow) {
 
 void ViewSettings::drawSystem(M5GFX& gfx, int onlyRow) {
     MeshService& ms = MeshService::getInstance();
-    if (onlyRow < 0) header(gfx, "SYSTEM");
     RowRect r[SYSTEM_N];
-    layoutRows(SYSTEM_ROWS, SYSTEM_N, r);
+    const int pages = layoutPagedRows(SYSTEM_ROWS, SYSTEM_N, _systemPage, r);
+    if (onlyRow < 0) {
+        header(gfx, "SYSTEM");
+        if (pages > 1) {
+            char text[24];
+            snprintf(text, sizeof(text), "[%d/%d]", _systemPage + 1, pages);
+            gfx.setTextDatum(textdatum_t::middle_right);
+            gfx.drawString(text, CONTENT_X + CONTENT_W, HEADER_Y + HEADER_H / 2);
+        }
+    }
     // While not dragging, follow the live values: the quick menu can change brightness/volume with
     // this page on screen.
     if (_dragRow < 0) {
@@ -406,34 +441,29 @@ void ViewSettings::drawSystem(M5GFX& gfx, int onlyRow) {
         _sliderVolume = BSP::getInstance().getBuzzerVolume();
     }
 
-    if (onlyRow < 0 || onlyRow == 0) {
+    if (r[0].h > 0 && (onlyRow < 0 || onlyRow == 0)) {
         char v[16];
         snprintf(v, sizeof(v), "%u%%", (unsigned)_sliderBrightness);
         sliderRow(gfx, r[0], SYSTEM_ROWS[0].label, v, _sliderBrightness / 5, 20, false);
     }
-    if (onlyRow < 0 || onlyRow == 1) {
+    if (r[1].h > 0 && (onlyRow < 0 || onlyRow == 1)) {
         sliderRow(gfx, r[1], SYSTEM_ROWS[1].label, volumeLabel(_sliderVolume), _sliderVolume, 3, true);
     }
-    if (onlyRow < 0 || onlyRow == 2) {
+    if (r[2].h > 0 && (onlyRow < 0 || onlyRow == 2)) {
         toggleRow(gfx, r[2], SYSTEM_ROWS[2].label, BSP::getInstance().getLedNotifications());
     }
-    if (onlyRow < 0 || onlyRow == 3) {
+    if (r[3].h > 0 && (onlyRow < 0 || onlyRow == 3)) {
         toggleRow(gfx, r[3], SYSTEM_ROWS[3].label, ms.getMapDarkTheme());
     }
-    if (onlyRow < 0 || onlyRow == 4) {
+    if (r[4].h > 0 && (onlyRow < 0 || onlyRow == 4)) {
         valueRow(gfx, r[4], SYSTEM_ROWS[4].label, buzzerModeLabel((uint8_t)BSP::getInstance().getBuzzerMode()));
     }
-    if (onlyRow < 0 || onlyRow == 5) {
+    if (r[5].h > 0 && (onlyRow < 0 || onlyRow == 5)) {
         valueRow(gfx, r[5], SYSTEM_ROWS[5].label, CLOCK_LABELS[clockFaceIndex(ms)]);
     }
-    if (onlyRow < 0 || onlyRow == 6) {
+    if (r[6].h > 0 && (onlyRow < 0 || onlyRow == 6)) {
         valueRow(gfx, r[6], SYSTEM_ROWS[6].label, powerModeLabel(ms.getPowerBtnAction()));
     }
-    if (onlyRow < 0 || onlyRow == 7) {
-        buttons3Row(gfx, r[7], "STANDBY", "CLOCK", "CLOCK+RX");
-    }
-    if (onlyRow < 0 || onlyRow == 8) actionRow(gfx, r[8], SYSTEM_ROWS[8].label);
-    if (onlyRow < 0 || onlyRow == 9) actionRow(gfx, r[9], SYSTEM_ROWS[9].label);
 }
 
 void ViewSettings::drawRadio(M5GFX& gfx, int onlyRow) {
@@ -443,35 +473,49 @@ void ViewSettings::drawRadio(M5GFX& gfx, int onlyRow) {
     layoutRows(RADIO_ROWS, RADIO_N, r);
 
     if (onlyRow < 0 || onlyRow == 0) {
-        valueRow(gfx, r[0], RADIO_ROWS[0].label, ms.getFrequencyRegionName(ms.getFrequency()));
+        const RadioBand* band = radioBand(ms.getRadioRegion());
+        valueRow(gfx, r[0], RADIO_ROWS[0].label, band ? band->name : "Select region");
     }
     if (onlyRow < 0 || onlyRow == 1) {
         valueRow(gfx, r[1], RADIO_ROWS[1].label, ms.getPresetName(ms.getModemPreset()));
     }
     if (onlyRow < 0 || onlyRow == 2) {
-        char v[16];
-        snprintf(v, sizeof(v), "%d dBm", (int)ms.getTxPower());
-        stepperRow(gfx, r[2], RADIO_ROWS[2].label, v,
-                   ms.getTxPower() > TX_POWERS[0], ms.getTxPower() < TX_POWERS[NUM_TX_POWERS - 1]);
+        char v[32];
+        const unsigned slot = ms.getFrequencySlot();
+        const int precision = modemParameters(ms.getModemPreset()).bandwidthKHz == 125 ? 4 : 3;
+        if (!ms.isRadioFrequencyValid()) {
+            snprintf(v, sizeof(v), "SELECT VALID SLOT");
+        } else if (slot > 0) {
+            snprintf(v, sizeof(v), "%u / %.*f MHz", slot, precision, (double)ms.getFrequency());
+        } else {
+            snprintf(v, sizeof(v), "%.*f MHz", precision, (double)ms.getFrequency());
+        }
+        valueRow(gfx, r[2], RADIO_ROWS[2].label, v);
     }
     if (onlyRow < 0 || onlyRow == 3) {
         char v[16];
-        snprintf(v, sizeof(v), "%u hop", (unsigned)ms.getHopLimit());
-        stepperRow(gfx, r[3], RADIO_ROWS[3].label, v, ms.getHopLimit() > 1, ms.getHopLimit() < 7);
+        snprintf(v, sizeof(v), "%d dBm", (int)ms.getTxPower());
+        stepperRow(gfx, r[3], RADIO_ROWS[3].label, v,
+                   ms.getTxPower() > TX_POWERS[0], ms.getTxPower() < TX_POWERS[NUM_TX_POWERS - 1]);
     }
     if (onlyRow < 0 || onlyRow == 4) {
+        char v[16];
+        snprintf(v, sizeof(v), "%u hop", (unsigned)ms.getHopLimit());
+        stepperRow(gfx, r[4], RADIO_ROWS[4].label, v, ms.getHopLimit() > 1, ms.getHopLimit() < 7);
+    }
+    if (onlyRow < 0 || onlyRow == 5) {
         char v[32];
         const uint8_t pct = ms.getDutyCyclePct();
         if (pct == 0) {
             snprintf(v, sizeof(v), "REGION %u%%", (unsigned)ms.getRegionDutyCyclePct());
         } else if (pct >= 100) {
-            snprintf(v, sizeof(v), "OVERRIDE (100%%)");
+            snprintf(v, sizeof(v), "REGION %u%%", (unsigned)ms.getEffectiveDutyCyclePct());
         } else {
-            snprintf(v, sizeof(v), "%u%%", (unsigned)pct);
+            snprintf(v, sizeof(v), "%u%%", (unsigned)ms.getEffectiveDutyCyclePct());
         }
-        valueRow(gfx, r[4], RADIO_ROWS[4].label, v);
+        valueRow(gfx, r[5], RADIO_ROWS[5].label, v);
     }
-    if (onlyRow < 0 || onlyRow == 5) {
+    if (onlyRow < 0 || onlyRow == 6) {
         char v[48];
         const uint8_t limit = ms.getEffectiveDutyCyclePct();
         if (limit == 0 || limit >= 100) {
@@ -481,7 +525,7 @@ void ViewSettings::drawRadio(M5GFX& gfx, int onlyRow) {
         } else {
             snprintf(v, sizeof(v), "%.2f%% / %u%%", (double)ms.getHourlyAirtimePct(), (unsigned)limit);
         }
-        infoRow(gfx, r[5], RADIO_ROWS[5].label, v);
+        infoRow(gfx, r[6], RADIO_ROWS[6].label, v);
     }
 }
 
@@ -536,6 +580,11 @@ void ViewSettings::drawChannels(M5GFX& gfx, int onlyRow) {
     }
     if (onlyRow < 0 || onlyRow == 6) {
         actionRow(gfx, r[6], CHANNEL_ROWS[6].label);
+    }
+    if (onlyRow < 0 || onlyRow == 7) {
+        char count[12];
+        snprintf(count, sizeof(count), "%u / 7", (unsigned)ms.getSecondaryChannels().size());
+        valueRow(gfx, r[7], CHANNEL_ROWS[7].label, count);
     }
 }
 
@@ -709,15 +758,57 @@ void ViewSettings::drawModal(M5GFX& gfx) {
     switch (_modal) {
         case Modal::Select: {
             const char* labels[8];
-            for (int i = 0; i < _selCount; ++i) labels[i] = _selLabels[i];
-            selectModal(gfx, _selTitle, labels, _selCount, _selIndex);
+            const int start = _selTarget == SelectTarget::Region ? _regionPage * 4 : 0;
+            const int count = _selTarget == SelectTarget::Region ? std::min(4, _selCount - start) : _selCount;
+            for (int i = 0; i < count; ++i) labels[i] = _selLabels[start + i];
+            selectModal(gfx, _selTitle, labels, count, _selIndex - start);
+            if (_selTarget == SelectTarget::Region) {
+                char pages[16];
+                snprintf(pages, sizeof(pages), "[%d/%d]", _regionPage + 1, (_selCount + 3) / 4);
+                gfx.setTextSize(1);
+                gfx.setTextColor(TFT_BLACK, TFT_LIGHTGRAY);
+                gfx.setTextDatum(textdatum_t::middle_right);
+                gfx.drawString(pages, SEL_X + SEL_W - 14, SEL_TOP + 21);
+            }
             break;
         }
         case Modal::Time: drawTimeModal(gfx, false); break;
         case Modal::Date: drawDateModal(gfx, false); break;
         case Modal::Confirm: confirmModal(gfx, _confirmTitle, _confirmMsg); break;
+        case Modal::FrequencySlot: drawSlotPicker(gfx, false); break;
+        case Modal::SecondaryList:
+        case Modal::SecondaryEdit: drawSecondaryModal(gfx); break;
         default: break;
     }
+}
+
+void ViewSettings::drawSlotPicker(M5GFX& gfx, bool valueOnly) {
+    const MeshService& ms = MeshService::getInstance();
+    const auto region = ms.getRadioRegion();
+    const auto preset = ms.getModemPreset();
+    const unsigned last = frequencySlotCount(region, preset);
+    if (!valueOnly) {
+        confirmModal(gfx, "FREQUENCY SLOT", "");
+        for (int i = 0; i < SLOT_STEP_COUNT; ++i) {
+            const int x = slotButtonX(i);
+            card(gfx, x, SLOT_BUTTON_Y, SLOT_BUTTON_W, SLOT_BUTTON_H, TFT_LIGHTGRAY);
+            char text[8];
+            snprintf(text, sizeof(text), "%+d", SLOT_STEPS[i]);
+            gfx.setTextColor(TFT_BLACK, TFT_LIGHTGRAY);
+            gfx.setTextDatum(textdatum_t::middle_center);
+            gfx.setTextSize(2);
+            gfx.drawString(text, x + SLOT_BUTTON_W / 2, SLOT_BUTTON_Y + SLOT_BUTTON_H / 2);
+        }
+    }
+    char text[32];
+    const int precision = modemParameters(preset).bandwidthKHz == 125 ? 4 : 3;
+    const double frequency = frequencyForSlot(region, preset, _slotDraft);
+    snprintf(text, sizeof(text), "%u / %u   %.*f MHz", (unsigned)_slotDraft, last, precision, frequency);
+    gfx.fillRect(CONFIRM_X + 12, CONFIRM_Y + 54, CONFIRM_W - 24, 50, TFT_WHITE);
+    gfx.setTextColor(TFT_BLACK, TFT_WHITE);
+    gfx.setTextDatum(textdatum_t::middle_center);
+    gfx.setTextSize(2);
+    gfx.drawString(text, CONFIRM_X + CONFIRM_W / 2, CONFIRM_Y + 80);
 }
 
 void ViewSettings::drawTimeModal(M5GFX& gfx, bool digitsOnly) {
@@ -755,12 +846,17 @@ void ViewSettings::openSelect(SelectTarget target) {
             break;
         case SelectTarget::Region:
             _selTitle = "REGION";
-            for (int i = 0; i < NUM_FREQ; ++i) _selLabels[i] = FREQ_LABELS[i];
-            _selCount = NUM_FREQ;
+            _selCount = RADIO_BAND_COUNT;
             _selIndex = -1;
-            for (int i = 0; i < NUM_FREQ; ++i) {
-                if (fabsf(FREQ_VALUES[i] - ms.getFrequency()) < 0.05f) _selIndex = i;
+            for (int i = 0; i < RADIO_BAND_COUNT; ++i) {
+                const auto& band = RADIO_BANDS[i];
+                const uint16_t slot = nearestFrequencySlot(band.region, ms.getModemPreset(), band.legacyKHz / 1000.0f);
+                snprintf(_regionLabels[i], sizeof(_regionLabels[i]), "%s  %.3f MHz", band.name,
+                         (double)frequencyForSlot(band.region, ms.getModemPreset(), slot));
+                _selLabels[i] = _regionLabels[i];
+                if (RADIO_BANDS[i].region == ms.getRadioRegion()) _selIndex = i;
             }
+            _regionPage = _selIndex < 0 ? 0 : _selIndex / 4;
             break;
         case SelectTarget::Preset:
             _selTitle = "MODEM PRESET";
@@ -819,7 +915,7 @@ void ViewSettings::openSelect(SelectTarget target) {
     }
     _modal = Modal::Select;
     drawModal(M5.Display);
-    EPDDriver::getInstance().flushRect(SEL_X, SEL_TOP, SEL_W, selHeight(_selCount));
+    EPDDriver::getInstance().flushRect(SEL_X, SEL_TOP, SEL_W, selHeight(_selTarget == SelectTarget::Region ? std::min(4, _selCount - _regionPage * 4) : _selCount));
     noteInteraction();
 }
 
@@ -842,9 +938,7 @@ void ViewSettings::applySelect(int option) {
             ms.setPowerBtnAction((uint8_t)_selIndex);
             break;
         case SelectTarget::Region:
-            if (_selIndex >= 0 && _selIndex < NUM_FREQ) {
-                ms.setFrequency(FREQ_VALUES[_selIndex]);
-            }
+            ms.setRadioRegion(RADIO_BANDS[_selIndex].region);
             break;
         case SelectTarget::Preset:
             ms.setModemPreset((ModemPreset)_selIndex);
@@ -879,13 +973,13 @@ void ViewSettings::applySelect(int option) {
 void ViewSettings::openConfirm(ConfirmTarget target) {
     _confirmTarget = target;
     switch (target) {
-        case ConfirmTarget::Reboot:
-            _confirmTitle = "REBOOT";
-            _confirmMsg = "Reboot the device?";
+        case ConfirmTarget::RestoreSecondary:
+            _confirmTitle = "RESTORE FROM SD";
+            _confirmMsg = "Replace secondary channels\nwith the SD backup?";
             break;
-        case ConfirmTarget::PowerOff:
-            _confirmTitle = "POWER OFF";
-            _confirmMsg = "Power the device off?";
+        case ConfirmTarget::RemoveSecondary:
+            _confirmTitle = "REMOVE CHANNEL";
+            _confirmMsg = "Remove this secondary channel?";
             break;
         case ConfirmTarget::Regenerate:
             _confirmTitle = "REGENERATE KEYS + ID";
@@ -914,15 +1008,15 @@ void ViewSettings::applyConfirm() {
     _modal = Modal::None;
     _confirmTarget = ConfirmTarget::None;
     switch (target) {
-        case ConfirmTarget::Reboot:
-            // A clean restart: the PMIC shutdown path would cut the rails before esp_restart()
-            // gets a chance to run.
-            MeshService::getInstance().saveConfig();
-            esp_restart();
+        case ConfirmTarget::RestoreSecondary:
+            _secondaryError = ms.restoreSecondaryChannels() ? nullptr : "SD BACKUP UNAVAILABLE";
+            _modal = Modal::SecondaryList;
+            UIEngine::getInstance().requestFullRefresh();
             break;
-        case ConfirmTarget::PowerOff:
-            ms.saveConfig();
-            BSP::getInstance().powerOff("Power Off");
+        case ConfirmTarget::RemoveSecondary:
+            ms.removeSecondaryChannel(_secondaryIndex);
+            _modal = Modal::SecondaryList;
+            UIEngine::getInstance().requestFullRefresh();
             break;
         case ConfirmTarget::Regenerate:
             ms.regenerateIdentity(true);
@@ -989,7 +1083,7 @@ bool ViewSettings::handleRootTouch(const TouchEvent& ev) {
 bool ViewSettings::handleSystemTouch(const TouchEvent& ev) {
     MeshService& ms = MeshService::getInstance();
     RowRect r[SYSTEM_N];
-    layoutRows(SYSTEM_ROWS, SYSTEM_N, r);
+    layoutPagedRows(SYSTEM_ROWS, SYSTEM_N, _systemPage, r);
 
     // --- sliders (Down/Move/Up, no Click: the tap that starts the drag must not fire twice) ---
     if (ev.type == TouchEventType::Down) {
@@ -1070,6 +1164,8 @@ bool ViewSettings::handleSystemTouch(const TouchEvent& ev) {
         redrawRow(row);
         return true;
     }
+    if (ev.type == TouchEventType::SwipeUp) return moveSystemPage(1);
+    if (ev.type == TouchEventType::SwipeDown) return moveSystemPage(-1);
     if (ev.type != TouchEventType::Click) return false;
 
     if (inRow(ev, r[2])) { // LED notifications
@@ -1087,19 +1183,6 @@ bool ViewSettings::handleSystemTouch(const TouchEvent& ev) {
     if (inRow(ev, r[4])) { openSelect(SelectTarget::BuzzerMode); return true; }
     if (inRow(ev, r[5])) { openSelect(SelectTarget::ClockFace); return true; }
     if (inRow(ev, r[6])) { openSelect(SelectTarget::PowerButton); return true; }
-    if (inRow(ev, r[7])) {
-        const int which = buttons3Hit(ev, r[7]);
-        if (which >= 0) {
-            ms.saveConfig(); // entering a low-power mode: persist everything before the rails change
-            BSP::getInstance().enterLowPower(which == 0 ? BSP::PowerMode::Standby
-                                               : which == 1 ? BSP::PowerMode::Clock
-                                                            : BSP::PowerMode::StandbyClock);
-            return true;
-        }
-        return false;
-    }
-    if (inRow(ev, r[8])) { openConfirm(ConfirmTarget::Reboot); return true; }
-    if (inRow(ev, r[9])) { openConfirm(ConfirmTarget::PowerOff); return true; }
     return false;
 }
 
@@ -1112,32 +1195,46 @@ bool ViewSettings::handleRadioTouch(const TouchEvent& ev) {
     if (inRow(ev, r[0])) { openSelect(SelectTarget::Region); return true; }
     if (inRow(ev, r[1])) { openSelect(SelectTarget::Preset); return true; }
     if (inRow(ev, r[2])) {
-        const int8_t cur = ms.getTxPower();
-        int idx = 0;
-        for (int i = 0; i < NUM_TX_POWERS; ++i) if (TX_POWERS[i] == cur) idx = i;
-        if (stepperHitMinus(ev, r[2]) && idx > 0) idx--;
-        else if (stepperHitPlus(ev, r[2]) && idx < NUM_TX_POWERS - 1) idx++;
-        else return true;
-        ms.setTxPower(TX_POWERS[idx]);
-        markSavePending();
-        redrawRow(2);
+        const auto region = ms.getRadioRegion();
+        if (region == RadioRegion::Unknown) {
+            openSelect(SelectTarget::Region);
+            return true;
+        }
+        _slotDraft = ms.getFrequencySlot();
+        if (_slotDraft == 0) _slotDraft = nearestFrequencySlot(region, ms.getModemPreset(), ms.getFrequency());
+        _modal = Modal::FrequencySlot;
+        drawSlotPicker(M5.Display, false);
+        EPDDriver::getInstance().flushRect(CONFIRM_X, CONFIRM_Y, CONFIRM_W, CONFIRM_H);
+        noteInteraction();
         return true;
     }
     if (inRow(ev, r[3])) {
+        const int8_t cur = ms.getTxPower();
+        int idx = 0;
+        for (int i = 0; i < NUM_TX_POWERS; ++i) if (TX_POWERS[i] == cur) idx = i;
+        if (stepperHitMinus(ev, r[3]) && idx > 0) idx--;
+        else if (stepperHitPlus(ev, r[3]) && idx < NUM_TX_POWERS - 1) idx++;
+        else return true;
+        ms.setTxPower(TX_POWERS[idx]);
+        markSavePending();
+        redrawRow(3);
+        return true;
+    }
+    if (inRow(ev, r[4])) {
         const uint8_t hops = ms.getHopLimit();
         uint8_t next = hops;
-        if (stepperHitMinus(ev, r[3])) next = (hops <= 1) ? 1 : (uint8_t)(hops - 1);
-        else if (stepperHitPlus(ev, r[3])) next = (hops >= 7) ? 7 : (uint8_t)(hops + 1);
+        if (stepperHitMinus(ev, r[4])) next = (hops <= 1) ? 1 : (uint8_t)(hops - 1);
+        else if (stepperHitPlus(ev, r[4])) next = (hops >= 7) ? 7 : (uint8_t)(hops + 1);
         else return true;
         if (next != hops) {
             ms.setHopLimit(next);
             markSavePending();
-            redrawRow(3);
+            redrawRow(4);
         }
         return true;
     }
-    if (inRow(ev, r[4])) { openSelect(SelectTarget::DutyCycle); return true; }
-    return inRow(ev, r[5]); // info row: consume, no action
+    if (inRow(ev, r[5])) { openSelect(SelectTarget::DutyCycle); return true; }
+    return inRow(ev, r[6]); // info row: consume, no action
 }
 
 bool ViewSettings::handleChannelsTouch(const TouchEvent& ev) {
@@ -1200,6 +1297,12 @@ bool ViewSettings::handleChannelsTouch(const TouchEvent& ev) {
     }
     if (inRow(ev, r[5])) { openSelect(SelectTarget::Role); return true; }
     if (inRow(ev, r[6])) { openConfirm(ConfirmTarget::Regenerate); return true; }
+    if (inRow(ev, r[7])) {
+        _secondaryError = nullptr;
+        _modal = Modal::SecondaryList;
+        UIEngine::getInstance().requestFullRefresh();
+        return true;
+    }
     return inRow(ev, r[2]) || inRow(ev, r[3]);
 }
 
@@ -1340,13 +1443,138 @@ bool ViewSettings::handleStorageTouch(const TouchEvent& ev) {
            inRow(ev, r[9]);
 }
 
+void ViewSettings::drawSecondaryModal(M5GFX& gfx) {
+    const auto& channels = MeshService::getInstance().getSecondaryChannels();
+    if (_modal == Modal::SecondaryList) {
+        const char* labels[8];
+        char names[7][27];
+        size_t count = channels.size();
+        for (size_t i = 0; i < count; ++i) {
+            snprintf(names[i], sizeof(names[i]), "%s%s", channels[i].name,
+                     channels[i].enabled ? "" : " (off)");
+            labels[i] = names[i];
+        }
+        if (count < 7) labels[count++] = "Add channel";
+        labels[count++] = "Restore from SD";
+        selectModal(gfx, _secondaryError ? _secondaryError : "SECONDARY CHANNELS", labels, count, -1);
+        return;
+    }
+    char name[34], key[32];
+    snprintf(name, sizeof(name), "Name  %s", _secondaryDraft.name);
+    snprintf(key, sizeof(key), "PSK  %u bytes (hex)", (unsigned)_secondaryDraft.pskLen);
+    const char* labels[] = {name, key, _secondaryDraft.enabled ? "Enabled" : "Disabled",
+                            "Save channel", "Remove channel"};
+    const char* title = _secondaryError ? _secondaryError : "SECONDARY CHANNEL";
+    selectModal(gfx, title, labels, _secondaryIndex < channels.size() ? 5 : 4, -1);
+}
+
+bool ViewSettings::handleSecondaryTouch(const TouchEvent& ev) {
+    if (ev.type != TouchEventType::Click) return true;
+    auto& mesh = MeshService::getInstance();
+    const auto& channels = mesh.getSecondaryChannels();
+    auto refresh = [] { UIEngine::getInstance().requestFullRefresh(); };
+    if (_modal == Modal::SecondaryList) {
+        const int restore = channels.size() + (channels.size() < 7);
+        const int row = selectModalHit(ev, restore + 1);
+        _secondaryError = nullptr;
+        if (row == restore) {
+            openConfirm(ConfirmTarget::RestoreSecondary);
+            return true;
+        }
+        if (row < 0) _modal = Modal::None;
+        else {
+            _secondaryIndex = row;
+            _secondaryDraft = (size_t)row < channels.size() ? channels[row] : ChannelConfig{};
+            if ((size_t)row == channels.size()) _secondaryDraft.enabled = true;
+            _secondaryError = nullptr;
+            _modal = Modal::SecondaryEdit;
+        }
+        refresh();
+        return true;
+    }
+    const int row = selectModalHit(ev, _secondaryIndex < channels.size() ? 5 : 4);
+    _secondaryError = nullptr;
+    if (row == 0) {
+        UIEngine::getInstance().openKeyboard(_secondaryDraft.name, [this](const std::string& value) {
+            if (value.empty() || value.size() >= sizeof(_secondaryDraft.name)) {
+                _secondaryError = "NAME: 1-15 BYTES";
+                return;
+            }
+            snprintf(_secondaryDraft.name, sizeof(_secondaryDraft.name), "%s", value.c_str());
+        });
+    } else if (row == 1) {
+        char hex[65] = {};
+        for (size_t i = 0; i < _secondaryDraft.pskLen; ++i)
+            snprintf(hex + i * 2, 3, "%02x", (unsigned)_secondaryDraft.psk[i]);
+        UIEngine::getInstance().openKeyboard(hex, [this](const std::string& value) {
+            if ((value.size() != 0 && value.size() != 32 && value.size() != 64) ||
+                value.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) {
+                _secondaryError = "PSK: 0, 32 OR 64 HEX DIGITS";
+                return;
+            }
+            memset(_secondaryDraft.psk, 0, sizeof(_secondaryDraft.psk));
+            _secondaryDraft.pskLen = value.size() / 2;
+            for (size_t i = 0; i < _secondaryDraft.pskLen; ++i) {
+                const char pair[] = {value[i * 2], value[i * 2 + 1], '\0'};
+                _secondaryDraft.psk[i] = strtoul(pair, nullptr, 16);
+            }
+        });
+    } else if (row == 2) {
+        _secondaryDraft.enabled = !_secondaryDraft.enabled;
+    } else if (row == 3) {
+        if (mesh.saveSecondaryChannel(_secondaryIndex, _secondaryDraft)) _modal = Modal::SecondaryList;
+        else _secondaryError = "CHOOSE A UNIQUE CHANNEL NAME";
+    } else if (row == 4) {
+        openConfirm(ConfirmTarget::RemoveSecondary);
+    } else {
+        _modal = Modal::SecondaryList;
+    }
+    refresh();
+    return true;
+}
+
 bool ViewSettings::handleModalTouch(const TouchEvent& ev) {
+    if (_modal == Modal::SecondaryList || _modal == Modal::SecondaryEdit) return handleSecondaryTouch(ev);
     switch (_modal) {
-        case Modal::Select: {
+        case Modal::FrequencySlot: {
             if (ev.type != TouchEventType::Click) return true;
-            const int hit = selectModalHit(ev, _selCount);
+            auto& ms = MeshService::getInstance();
+            if (confirmHitOk(ev) || confirmHitCancel(ev) || !inConfirmCard(ev)) {
+                if (confirmHitOk(ev)) {
+                    ms.setFrequencySlot(_slotDraft);
+                    markSavePending();
+                }
+                _modal = Modal::None;
+                drawPage(M5.Display);
+                flushContentGrayscale();
+                noteInteraction();
+                return true;
+            }
+            const int last = frequencySlotCount(ms.getRadioRegion(), ms.getModemPreset());
+            for (int i = 0; i < SLOT_STEP_COUNT; ++i) {
+                if (!inRect(ev, slotButtonX(i), SLOT_BUTTON_Y, SLOT_BUTTON_W, SLOT_BUTTON_H)) continue;
+                const int next = std::max(1, std::min(last, _slotDraft + SLOT_STEPS[i]));
+                if (next != _slotDraft) {
+                    _slotDraft = next;
+                    drawSlotPicker(M5.Display, true);
+                    EPDDriver::getInstance().flushRect(CONFIRM_X + 12, CONFIRM_Y + 54, CONFIRM_W - 24, 50);
+                    noteInteraction();
+                }
+                break;
+            }
+            return true;
+        }
+        case Modal::Select: {
+            if (_selTarget == SelectTarget::Region && (ev.type == TouchEventType::SwipeUp || ev.type == TouchEventType::SwipeDown)) {
+                scrollPage(ev.type == TouchEventType::SwipeUp ? 1 : -1);
+                return true;
+            }
+            if (ev.type != TouchEventType::Click) return true;
+            const int start = _selTarget == SelectTarget::Region ? _regionPage * 4 : 0;
+            const int count = _selTarget == SelectTarget::Region ? std::min(4, _selCount - start) : _selCount;
+            const int hit = selectModalHit(ev, count);
             if (hit >= 0) {
-                applySelect(hit);
+                applySelect(hit + start);
                 _modal = Modal::None;
                 drawPage(M5.Display);
                 flushContentGrayscale();

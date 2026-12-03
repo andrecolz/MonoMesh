@@ -127,25 +127,44 @@ void AlarmService::init() {
             BSP::getInstance().getLocalDateTime(y, mo, d, hh, mm, ss);
             int wd = BSP::getInstance().getLocalWeekday();
             const int wakeHh = hh, wakeMm = mm;
+            const int32_t bootMinute = toSerialDays(y, mo, d) * 1440 + hh * 60 + mm;
+            Preferences wakePrefs;
+            if (wakePrefs.begin("alarmwake", false)) {
+                const int32_t scheduledMinute = wakePrefs.getInt("minute", -1);
+                const auto index = wakePrefs.getUChar("index", UINT8_MAX);
+                wakePrefs.remove("minute");
+                wakePrefs.end();
+                if (scheduledMinute <= bootMinute && scheduledMinute >= bootMinute - 5 &&
+                    index < _alarms.size() && _alarms[index].enabled && _alarms[index].powerWake) {
+                    _firedKey = bootMinute;
+                    persistFiredKey(_firedKey);
+                    startRinging(index);
+                }
+            }
             // The boot (SD mount, radio init, e-paper splash) takes seconds: if it crosses the
             // minute the RTC alarm fired in, the exact-minute match below would never hit and the
-            // alarm would be silently lost. Try the previous minute too (same day; a wake across
-            // midnight is rare enough to skip).
+            // alarm would be silently lost. Try the previous minute, including across midnight.
             for (int back = 0; back < 2 && !_ringing; ++back) {
                 for (size_t i = 0; i < _alarms.size(); ++i) {
-                    if (alarmMatches(_alarms[i], y, mo, d, wd, hh, mm)) {
+                    if (_alarms[i].powerWake && alarmMatches(_alarms[i], y, mo, d, wd, hh, mm)) {
                         ESP_LOGI(TAG, "Power-on wake by the RTC alarm: ringing '%s'", _alarms[i].name);
                         startRinging(i);
-                        _firedKey = ((int32_t)toSerialDays(y, mo, d) * 1440) + wakeHh * 60 + wakeMm;
+                        _firedKey = bootMinute;
                         persistFiredKey(_firedKey);
                         break;
                     }
                 }
                 if (_ringing || back == 1) break;
                 if (--mm < 0) {
-                    if (hh == 0) break;   // previous day not covered
                     mm = 59;
-                    --hh;
+                    if (--hh < 0) {
+                        hh = 23;
+                        wd = (wd + 6) % 7;
+                        if (--d == 0) {
+                            if (--mo == 0) { mo = 12; --y; }
+                            d = daysInMonth(y, mo);
+                        }
+                    }
                 }
             }
             if (!_ringing) {
@@ -351,6 +370,33 @@ void AlarmService::save() {
     StorageManager::getInstance().saveAlarms(_alarms);
 }
 
+namespace {
+bool canArmDate(const AlarmRecord& alarm, int year, int month, int day, int nowMinutes) {
+    const int target = toSerialDays(alarm.year, alarm.month, alarm.day);
+    const int today = toSerialDays(year, month, day);
+    if (target < today || (target == today && alarm.hour * 60 + alarm.minute <= nowMinutes)) return false;
+
+    // The chip compares day-of-month and time. Find the first upcoming match,
+    // including across months without day 29, 30 or 31.
+    if (alarm.hour * 60 + alarm.minute <= nowMinutes) addDays(year, month, day, 1);
+    for (int elapsed = 0; elapsed <= 62; ++elapsed) {
+        if (day == alarm.day) return toSerialDays(year, month, day) == target;
+        if (toSerialDays(year, month, day) >= target) break;
+        addDays(year, month, day, 1);
+    }
+    return false;
+}
+}
+
+bool AlarmService::canWakeFromOff(const AlarmRecord& alarm) const {
+    BSP& bsp = BSP::getInstance();
+    if (!bsp.isRtcValid()) return false;
+    if (alarm.repeat == 1) return alarm.daysMask != 0;
+    int year, month, day, hour, minute, second;
+    bsp.getLocalDateTime(year, month, day, hour, minute, second);
+    return canArmDate(alarm, year, month, day, hour * 60 + minute);
+}
+
 bool AlarmService::armRtcAlarm() {
     if (_alarms.empty()) return false;
     if (!BSP::getInstance().isRtcValid()) {
@@ -387,7 +433,7 @@ bool AlarmService::armRtcAlarm() {
             // weekday), which the RX8130 week alarm can still represent.
             if (bestK < 0 && (a.daysMask & (1u << wdMon))) bestK = 7;
             if (bestK < 0) continue;
-            if (bestIdx < 0 || bestK < bestDelta) {
+            if (bestIdx < 0 || bestK < bestDelta || (bestK == bestDelta && a.hour * 60 + a.minute < _alarms[bestIdx].hour * 60 + _alarms[bestIdx].minute)) {
                 bestIdx = (int)i;
                 bestDelta = bestK;
                 bestDayOfMonth = 0; // 0 -> the RX8130 week alarm is the one to use
@@ -395,28 +441,11 @@ bool AlarmService::armRtcAlarm() {
             }
         } else {
             const int delta = toSerialDays(a.year, a.month, a.day) - today;
-            if (delta < 0) continue; // past date: it will never fire again
-            if (delta == 0 && (a.hour * 60 + a.minute) <= nowMinutes) continue;
-            // The RX8130 day alarm matches the day of month only (month/year are ignored): it can
-            // represent this date only when the next occurrence of that day of month IS the target
-            // date. A farther date (e.g. +40 days) must not arm "day 20" and ring a month early; the
-            // alarm still rings normally while the device is on, it just cannot wake from power off.
-            // The scan must start from *today*: skipping it meant that arming a next-month date while
-            // today shares its day of month (15/01 for a 15/02 alarm) rang tonight, a month early.
-            int cy = y, cm = mo, cd = d;
-            bool dayMatches = false;
-            for (int guard = 0; guard < 32; ++guard) {
-                if (cd == a.day) {
-                    dayMatches = (cy == a.year && cm == a.month && cd == a.day);
-                    break;
-                }
-                addDays(cy, cm, cd, 1);
-            }
-            if (!dayMatches) {
-                ESP_LOGW(TAG, "Alarm '%s' is beyond the RTC day-alarm range: not a power-on wake", a.name);
+            if (!canArmDate(a, y, mo, d, nowMinutes)) {
+                ESP_LOGW(TAG, "Alarm '%s' cannot be scheduled by the RTC", a.name);
                 continue;
             }
-            if (bestIdx < 0 || delta < bestDelta) {
+            if (bestIdx < 0 || delta < bestDelta || (delta == bestDelta && a.hour * 60 + a.minute < _alarms[bestIdx].hour * 60 + _alarms[bestIdx].minute)) {
                 bestIdx = (int)i;
                 bestDelta = delta;
                 bestDayOfMonth = a.day;
@@ -434,10 +463,23 @@ bool AlarmService::armRtcAlarm() {
     const AlarmRecord& a = _alarms[bestIdx];
     ESP_LOGI(TAG, "Arming RTC alarm for '%s' %02u:%02u in %d day(s) (power-wake)",
              a.name, (unsigned)a.hour, (unsigned)a.minute, bestDelta);
-    return BSP::getInstance().armRtcAlarmAt(a.hour, a.minute, bestDayOfMonth, bestWeekday);
+    if (!BSP::getInstance().armRtcAlarmAt(a.hour, a.minute, bestDayOfMonth, bestWeekday)) return false;
+    Preferences wakePrefs;
+    if (wakePrefs.begin("alarmwake", false)) {
+        const int32_t scheduledMinute = (today + bestDelta) * 1440 + a.hour * 60 + a.minute;
+        wakePrefs.remove("minute");
+        if (wakePrefs.putUChar("index", (uint8_t)bestIdx) == 1) wakePrefs.putInt("minute", scheduledMinute);
+        wakePrefs.end();
+    }
+    return true;
 }
 
 void AlarmService::disarmRtcAlarm() {
+    Preferences wakePrefs;
+    if (wakePrefs.begin("alarmwake", false)) {
+        wakePrefs.remove("minute");
+        wakePrefs.end();
+    }
     BSP::getInstance().disarmRtcAlarm();
 }
 

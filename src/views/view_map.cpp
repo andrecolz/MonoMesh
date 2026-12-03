@@ -246,7 +246,7 @@ void ViewMap::onEnter() {
         // then the area the map actually covers.
         if (!pickZoomWithTile()) {
             if (!centerOnNode() || !pickZoomWithTile()) {
-                if (_usePack) {
+                if (_usePack || _useVector) {
                     if (centerOnPack()) pickZoomWithTile();
                 } else if (centerOnAvailableTiles()) {
                     pickZoomWithTile();
@@ -259,7 +259,7 @@ void ViewMap::onEnter() {
         // The card may have been swapped, or the saved view may point at an uncovered area: re-centre
         // on the area we actually hold instead of showing white until the user taps the header button.
         if (!_zooms.empty() && !pickZoomWithTile()) {
-            const bool recentred = _usePack ? centerOnPack() : centerOnAvailableTiles();
+            const bool recentred = (_usePack || _useVector) ? centerOnPack() : centerOnAvailableTiles();
             if (recentred) {
                 pickZoomWithTile();
                 saveView(true); // keep the new centre, so the next entry does not have to re-scan
@@ -521,8 +521,8 @@ bool ViewMap::centerOnPack() {
         // Vector container: centre on the covered bbox at a mid zoom.
         const mm_vmap* m = _vector.map();
         // untrusted header: clamp before the degrees reach the Mercator math
-        double lat = (m->bbox_e7[0] + m->bbox_e7[2]) / 2.0 / 1e7;
-        double lon = (m->bbox_e7[1] + m->bbox_e7[3]) / 2.0 / 1e7;
+        double lat = ((double)m->bbox_e7[0] + m->bbox_e7[2]) / 2.0 / 1e7;
+        double lon = ((double)m->bbox_e7[1] + m->bbox_e7[3]) / 2.0 / 1e7;
         _centerLat = std::max(-85.0, std::min(85.0, lat));
         _centerLon = std::max(-180.0, std::min(180.0, lon));
         _zoomLevel = _zooms.empty() ? _vector.zmin() : _zooms[_zooms.size() / 2];
@@ -1179,7 +1179,10 @@ bool ViewMap::tileExistsAt(int z, double lat, double lon) {
     if (_useVector) {
         // Vector bands cover the container bbox at every served zoom: the zoom
         // snap only needs the level to be in the band range.
-        return z >= _vector.zmin() && z <= _vector.zmax();
+        const mm_vmap* map = _vector.map();
+        return z >= _vector.zmin() && z <= _vector.zmax() &&
+               lat * 1e7 >= map->bbox_e7[0] && lat * 1e7 <= map->bbox_e7[2] &&
+               lon * 1e7 >= map->bbox_e7[1] && lon * 1e7 <= map->bbox_e7[3];
     }
     double tx = 0, ty = 0;
     latLonToTile(lat, lon, z, tx, ty);
@@ -1377,8 +1380,16 @@ void ViewMap::composeScene(int x0, int y0, int x1, int y1) {
     if (_useVector) {
         // Vector bands: the shared rasteriser draws layers + labels straight
         // into the clip rect (strip repaints after a pan are cheap by design).
-        composeVectorScene(x0, y0, x1, y1);
-        drawn = 1;  // the bands cover the region: no "no map here" hint
+        double south, west, north, east;
+        tileToLatLon(tileX + (x0 - 240.0) / TILE_SIZE,
+                     tileY + (y1 - CV_H / 2.0) / TILE_SIZE, _zoomLevel, south, west);
+        tileToLatLon(tileX + (x1 - 240.0) / TILE_SIZE,
+                     tileY + (y0 - CV_H / 2.0) / TILE_SIZE, _zoomLevel, north, east);
+        const auto* map = _vector.map();
+        if (north * 1e7 >= map->bbox_e7[0] && south * 1e7 <= map->bbox_e7[2] &&
+            east * 1e7 >= map->bbox_e7[1] && west * 1e7 <= map->bbox_e7[3]) {
+            drawn = composeVectorScene(x0, y0, x1, y1) ? 1 : 0;
+        }
     } else {
     for (int ty = ty0; ty <= ty1; ++ty) {
         if (ty < 0 || ty >= maxTile) continue;
@@ -1431,8 +1442,8 @@ void ViewMap::composeScene(int x0, int y0, int x1, int y1) {
 
 // ---------------------------------------------------------------- vector
 
-void ViewMap::composeVectorScene(int x0, int y0, int x1, int y1) {
-    if (!_canvasReady || !_useVector || !_vector.isOpen()) return;
+bool ViewMap::composeVectorScene(int x0, int y0, int x1, int y1) {
+    if (!_canvasReady || !_useVector || !_vector.isOpen()) return false;
     const uint32_t t0 = millis();
     const uint32_t readsBefore = _vector.chunkReads();
     const size_t payloadBefore = _vector.payloadBytes();
@@ -1444,7 +1455,7 @@ void ViewMap::composeVectorScene(int x0, int y0, int x1, int y1) {
         _vecScratch = (uint8_t*)heap_caps_malloc(kScratchBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (!_vecScratch) {
             ESP_LOGE("ViewMap", "vector scratch not allocated");
-            return;
+            return false;
         }
     }
 
@@ -1491,6 +1502,7 @@ void ViewMap::composeVectorScene(int x0, int y0, int x1, int y1) {
     if (mm_render_view_cached_ex(_vector.map(), _vector.chunks(), &view, &canvas, &theme,
                                  &_labelCache, fullFrame ? 1 : 0) != 0) {
         ESP_LOGW("ViewMap", "vector render failed");
+        return false;
     }
 
     // Diagnostics (plan Fase 3.5): frame time, SD traffic and memory headroom
@@ -1508,6 +1520,7 @@ void ViewMap::composeVectorScene(int x0, int y0, int x1, int y1) {
                  (unsigned)(_vector.pinnedBytes() / 1024),
                  (unsigned)(_vector.preloadBytes() / 1024), (unsigned)(heapFree / 1024));
     }
+    return true;
 }
 
 // ---------------------------------------------------------------- touch

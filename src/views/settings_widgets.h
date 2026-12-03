@@ -30,7 +30,6 @@ constexpr int CONTENT_BOTTOM = 729;  // nav bar starts at 730
 constexpr int GAP = 6;
 constexpr int ROW_H = 56;            // standard row (toggle / stepper / value / action)
 constexpr int SLIDER_H = 72;         // slider and SD card rows
-constexpr int BUTTON3_H = 64;        // three side-by-side action buttons
 constexpr int ROOT_ROW_H = 64;       // category list rows (no subtitle: shorter than before)
 constexpr int ROOT_GAP = 8;          // same spacing as the mesh node cards (80 + 8)
 constexpr int HEADER_Y = 44;
@@ -45,7 +44,6 @@ enum class RowKind : uint8_t {
     Slider,   // label + value on top, draggable track below (SLIDER_H)
     Stepper,  // label left, [-] value [+] on the right
     Action,   // full-width button row
-    Buttons3, // one row with three action buttons (BUTTON3_H)
     SdCard    // label/value + usage bar, read-only (SLIDER_H)
 };
 
@@ -63,7 +61,6 @@ inline int rowHeight(RowKind k) {
     switch (k) {
         case RowKind::Slider:
         case RowKind::SdCard: return SLIDER_H;
-        case RowKind::Buttons3: return BUTTON3_H;
         default: return ROW_H;
     }
 }
@@ -77,6 +74,26 @@ inline int layoutRows(const RowDef* defs, int n, RowRect* out) {
         y += out[i].h + GAP;
     }
     return n;
+}
+
+// Fill visible row rectangles by their original index, and return the total
+// page count. Hidden rows have zero height for both drawing and hit testing.
+inline int layoutPagedRows(const RowDef* defs, int n, int page, RowRect* out = nullptr) {
+    int current = 0;
+    int y = CONTENT_TOP;
+    for (int i = 0; i < n; ++i) {
+        const int h = rowHeight(defs[i].kind);
+        if (y + h > CONTENT_BOTTOM + 1) {
+            ++current;
+            y = CONTENT_TOP;
+        }
+        if (out) {
+            out[i].y = y;
+            out[i].h = current == page ? h : 0;
+        }
+        y += h + GAP;
+    }
+    return current + 1;
 }
 
 inline bool inRect(const TouchEvent& ev, int x, int y, int w, int h) {
@@ -247,31 +264,6 @@ inline void actionRow(M5GFX& g, const RowRect& r, const char* label) {
     g.drawString(label, CONTENT_X + CONTENT_W / 2, r.y + r.h / 2);
 }
 
-inline void buttons3Row(M5GFX& g, const RowRect& r, const char* a, const char* b, const char* c) {
-    const char* labels[3] = {a, b, c};
-    const int bw = 148;
-    const int gap = (CONTENT_W - 3 * bw) / 2; // 8
-    for (int i = 0; i < 3; ++i) {
-        const int bx = CONTENT_X + i * (bw + gap);
-        g.drawRoundRect(bx, r.y, bw, r.h, CORNER, TFT_BLACK);
-        g.fillRoundRect(bx + 1, r.y + 1, bw - 2, r.h - 2, CORNER - 1, TFT_WHITE);
-        g.setTextColor(TFT_BLACK, TFT_WHITE);
-        g.setTextDatum(textdatum_t::middle_center);
-        g.setTextSize(2);
-        g.drawString(labels[i], bx + bw / 2, r.y + r.h / 2);
-    }
-}
-
-inline int buttons3Hit(const TouchEvent& ev, const RowRect& r) {
-    const int bw = 148;
-    const int gap = (CONTENT_W - 3 * bw) / 2;
-    for (int i = 0; i < 3; ++i) {
-        const int bx = CONTENT_X + i * (bw + gap);
-        if (inRect(ev, bx, r.y, bw, r.h)) return i;
-    }
-    return -1;
-}
-
 inline void sdCardRow(M5GFX& g, const RowRect& r, const char* value, float fraction, bool mounted) {
     card(g, CONTENT_X, r.y, CONTENT_W, r.h);
     g.setTextColor(TFT_BLACK, TFT_WHITE);
@@ -380,7 +372,7 @@ inline void rootIcon(M5GFX& g, RootIcon kind, int cx, int cy, uint16_t color, ui
 }
 
 // ---------------------------------------------------------------- modals
-// Confirmation dialog (destructive actions and power/reboot).
+// Confirmation dialog.
 constexpr int CONFIRM_X = 40;
 constexpr int CONFIRM_Y = 250;
 constexpr int CONFIRM_W = 400;

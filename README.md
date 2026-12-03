@@ -6,7 +6,22 @@ Wi-Fi required.
 
 [![CI](https://github.com/andrecolz/MonoMesh/actions/workflows/ci.yml/badge.svg)](https://github.com/andrecolz/MonoMesh/actions/workflows/ci.yml)
 
-Current release: **v1.0b (beta)**
+Current firmware version: **v1.2**
+
+## M5Burner
+
+For a factory installation on Paper Mono, use the merged `MonoMesh-factory-bin`
+artifact from a successful [CI run](https://github.com/andrecolz/MonoMesh/actions/workflows/ci.yml),
+or build the image locally:
+
+```bash
+pio run -e m5paper-mono
+python3 tools/make_factory_bin.py -o dist/MonoMesh-1.2-PaperMono-M5Burner.bin
+```
+
+The factory image is written at `0x0` and overwrites the device's NVS settings.
+To preserve settings on an existing MonoMesh installation with the same partition
+table, write only the application image at `0x10000`.
 
 ## What it can do
 
@@ -25,8 +40,8 @@ Current release: **v1.0b (beta)**
   (parentheses and contextual percent) on a phone-style keypad; the expression
   line and the big result refresh with a fast partial update. No scientific
   functions and no history.
-- **On-screen settings** — region, modem preset, frequency, TX power, hop
-  limit, channel name and PSK, node identity and role, broadcast intervals,
+- **On-screen settings** — region, modem preset, frequency slot with MHz preview,
+  TX power, hop limit, primary and secondary channels, node identity and role, broadcast intervals,
   TX duty-cycle budget, rebroadcast mode, buzzer mode, timezone/RTC, clock
   orientation and storage info.
 - **Alarms** — up to 12 alarms with a name, one exact date or weekly days,
@@ -35,9 +50,10 @@ Current release: **v1.0b (beta)**
   popup in the UI and on the clock face (with the alarm name) in standby/clock.
 - **Power modes** — power off, standby with the radio always listening, giant
   clock, clock + RX; battery protection and configurable power-button action.
-- **Works without MicroSD** — settings, keys and recent messages persist in
-  NVS; the card adds full chat history, node database, maps and the alarm
-  list mirror (`/monomesh/alarms.txt`).
+- **Works without MicroSD** — settings and keys persist in NVS. Internal flash
+  stores messages received during standby for recovery after a restart. The card
+  adds chat history, the node database, maps and a mirror of the alarm list
+  (`/monomesh/alarms.txt`).
 
 ## Offline maps
 

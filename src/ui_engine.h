@@ -74,6 +74,15 @@ private:
     // Navigation Bar State. The bar always has 4 buttons: _navHistory maps each position to a
     // function, most recently selected first (only a pick from the drawer reorders it).
     static constexpr size_t NUM_NAV_ITEMS = 4;
+    static constexpr int NAV_SIDE_MARGIN = 14; // matches the list cards
+    static constexpr int NAV_ITEM_GAP = 8;
+    static constexpr int NAV_ITEM_WIDTH =
+        (480 - 2 * NAV_SIDE_MARGIN - (static_cast<int>(NUM_NAV_ITEMS) - 1) * NAV_ITEM_GAP) /
+        static_cast<int>(NUM_NAV_ITEMS);
+
+    static constexpr int navItemX(size_t index) {
+        return NAV_SIDE_MARGIN + static_cast<int>(index) * (NAV_ITEM_WIDTH + NAV_ITEM_GAP);
+    }
 
     // Function catalogue: order of the drawer cells (fixed), never reordered by usage. Names are
     // English; the ones that do not fit a 222 px cell get shortened.
@@ -105,6 +114,7 @@ private:
 
     // Alarm popup: shown while an alarm rings in the normal UI (in standby/clock the alarm uses the
     // clock face + banner instead). It is the topmost overlay and owns every touch while it is up.
+    bool _meshTimePopupOpen = false;
     bool _alarmPopupOpen = false;
     bool _alarmPopupSwallow = false;   // swallow the rest of the gesture that dismissed the popup
 

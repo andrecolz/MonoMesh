@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """Compose the single factory image burned at 0x0 in production.
 
-Layout (the same one `pio run -t upload` writes):
+Layout for a fresh installation:
 
     0x00000  bootloader.bin
     0x08000  partitions.bin
     0x10000  firmware.bin
+
+The padding covers the NVS and PHY partitions. Use only `firmware.bin` at
+0x10000 to update a device that already has this partition table and preserve
+its settings. Arduino's default PlatformIO upload also writes boot_app0.bin
+at 0xE000, an address inside MonoMesh's NVS partition.
 
 The image header at 0x0 declares the flash mode used by the ROM to boot and it
 *MUST* be DIO (byte 2 == 0x02). With QIO the ESP32-S3 ROM cannot read the flash
@@ -182,8 +187,9 @@ def main():
     digest = hashlib.sha256(written).hexdigest()
     print("factory bin %s: %d B, header mode=DIO, sha256=%s" % (
         output, len(written), digest))
-    print("flash with: esptool.py --chip esp32s3 erase_flash && "
-          "esptool.py --chip esp32s3 write_flash 0x0 %s" % output)
+    print("factory install: esptool.py --chip esp32s3 write_flash 0x0 %s" % output)
+    print("existing MonoMesh install (same partition table): "
+          "esptool.py --chip esp32s3 write_flash 0x10000 %s" % (build_dir / "firmware.bin"))
     return 0
 
 

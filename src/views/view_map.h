@@ -162,7 +162,7 @@ private:
     void composeScene(int x0, int y0, int x1, int y1);
     // Vector path: draws the map layers + labels into the canvas clip rect with
     // the shared libmapcore rasteriser (strip repaints are just narrow clips).
-    void composeVectorScene(int x0, int y0, int x1, int y1);
+    bool composeVectorScene(int x0, int y0, int x1, int y1);
     void publishRect(int canvasY0, int canvasY1, bool grayscale);
     void scrollCanvas(int dx, int dy);
     void renderFull(bool grayscale);
