@@ -6,7 +6,7 @@ MonoMesh is open-source firmware that lets you send messages, browse mesh nodes,
 and view offline maps directly on the e-paper touchscreen. It works with
 Meshtastic nodes and does not require Bluetooth or Wi-Fi.
 
-[Install MonoMesh](#download-and-install) · [Features](#what-it-can-do) · [Offline maps](#offline-maps) · [Discussions](https://github.com/andrecolz/MonoMesh/discussions)
+[Install MonoMesh](#download-and-install) · [Features](#what-it-can-do) · [Offline maps](#offline-maps) · [Photo gallery](docs/images/README.md) · [Discussions](https://github.com/andrecolz/MonoMesh/discussions)
 
 [![CI](https://github.com/andrecolz/MonoMesh/actions/workflows/ci.yml/badge.svg)](https://github.com/andrecolz/MonoMesh/actions/workflows/ci.yml)
 
