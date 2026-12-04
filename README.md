@@ -6,7 +6,7 @@ MonoMesh is open-source firmware that lets you send messages, browse mesh nodes,
 and view offline maps directly on the e-paper touchscreen. It works with
 Meshtastic nodes and does not require Bluetooth or Wi-Fi.
 
-[Download firmware](#download-and-install) · [Features](#what-it-can-do) · [Offline maps](#offline-maps) · [Discussions](https://github.com/andrecolz/MonoMesh/discussions)
+[Install MonoMesh](#download-and-install) · [Features](#what-it-can-do) · [Offline maps](#offline-maps) · [Discussions](https://github.com/andrecolz/MonoMesh/discussions)
 
 [![CI](https://github.com/andrecolz/MonoMesh/actions/workflows/ci.yml/badge.svg)](https://github.com/andrecolz/MonoMesh/actions/workflows/ci.yml)
 
@@ -15,6 +15,17 @@ Meshtastic nodes and does not require Bluetooth or Wi-Fi.
 ## Download and install
 
 **Current firmware: v1.2** · **Hardware: M5Stack Paper Mono**
+
+### Install with M5Burner
+
+Open the [Paper Mono firmware catalog in M5Burner](https://burner.m5stack.com/device/paper-mono)
+and search for **MonoMesh**. Select the MonoMesh entry for Paper Mono and follow
+M5Burner's installation prompts. Back up your device before flashing.
+
+If you don't see MonoMesh in the catalog or prefer a manual install, use the
+GitHub Actions build below.
+
+### Manual install from GitHub Actions
 
 1. Open the [successful v1.2 build](https://github.com/andrecolz/MonoMesh/actions/runs/47161228091#artifacts). Sign in to GitHub, download `MonoMesh-factory-bin` under **Artifacts**, and unzip it to get `MonoMesh.factory.bin`. If that artifact has expired, see the build instructions below.
 2. Connect your Paper Mono over USB. Install [esptool](https://docs.espressif.com/projects/esptool/en/latest/esp32s3/) and replace `PORT` in the command below with your device's serial port.
