@@ -37,7 +37,7 @@ static constexpr const char* KB_PUNCTUATION[] = {
 // zero side margins: while it is open the bar separator row is covered (so bar + menu read as one
 // surface) and only the bottom edge is closed by a 2 px line with rounded corners.
 static constexpr int32_t QM_X = 0;
-static constexpr int32_t QM_Y = 43;                // covers the status bar separator row
+static constexpr int32_t QM_Y = STATUS_BAR_HEIGHT - 1; // covers the status bar separator row
 static constexpr int32_t QM_W = 480;
 static constexpr int32_t QM_H = 171;               // Y: 43..213
 static constexpr int32_t QM_BOTTOM = QM_Y + QM_H;  // exclusive
@@ -65,11 +65,10 @@ static constexpr uint32_t QM_REPEAT_DELAY_MS = 380;
 static constexpr uint32_t QM_REPEAT_INTERVAL_MS = 180;
 
 // Function drawer geometry. The panel rises from the bottom and stops exactly where the first box
-// of every list starts (header line at 76 + the same 8 px gap used by the chat cards): the top
+// of every list starts (8 px below the view header line): the top
 // border lands on the top edge of the first box of the view underneath. It is the vertical mirror
 // of the quick menu: full-bleed sides, 2 px border with 18 px radius only on the open side (the top
 // here), bottom running off the screen.
-static constexpr int32_t FD_TOP = 84;
 static constexpr int32_t FD_R = 18;
 static constexpr int32_t FD_T = 2;
 // Function grid: two 222 px cells per row inside the same 452 px span used by every card (14..466),
@@ -80,8 +79,11 @@ static constexpr int32_t FD_COL_GAP = 8;
 static constexpr int32_t FD_CELL_W = (452 - FD_COL_GAP) / 2;
 static constexpr int32_t FD_CELL_H = 64;
 static constexpr int32_t FD_ROW_STEP = 72;
-static constexpr int32_t FD_ROW1_Y = FD_TOP + 8;
 static constexpr size_t FD_COLS = 2;
+
+int viewTop() {
+    return MeshService::getInstance().showStatusBar() ? STATUS_BAR_HEIGHT : 0;
+}
 
 bool UIEngine::init() {
     ESP_LOGI(TAG, "Initializing UI Engine & Views...");
@@ -307,16 +309,15 @@ void UIEngine::update() {
             return;
         }
 
-        // 4. Top bar click or swipe down *starting inside the top bar* opens the Quick Menu (works
-        // even if the keyboard is open). A swipe that starts lower down belongs to the view: on the
-        // map it used to steal the gesture needed to pan the map. A slow drag is reported as Up by
-        // TouchManager (anything longer than 600 ms), so it must open the menu too instead of
-        // falling through to the view under the release point.
-        if (ev.type == TouchEventType::Click && ev.y >= 0 && ev.y < 44) {
+        // 4. A tap or swipe down starting inside the visible status bar opens the Quick Menu.
+        // Swipes that start lower down belong to the view. TouchManager reports a slow drag as Up,
+        // so check its starting point and travel before handing it to the view under the release.
+        const int contentY = viewTop();
+        if (ev.type == TouchEventType::Click && ev.y >= 0 && ev.y < contentY) {
             openQuickMenu();
             return;
         }
-        if (ev.startY >= 0 && ev.startY < 44 &&
+        if (ev.startY >= 0 && ev.startY < contentY &&
             (ev.type == TouchEventType::SwipeDown ||
              (ev.type == TouchEventType::Up && (ev.y - ev.startY) >= 60))) {
             openQuickMenu();
@@ -326,7 +327,7 @@ void UIEngine::update() {
         // 4b. A Move of the gesture that opens the drawer/quick menu must not reach the view: the
         // swipe would pan the map (or scroll a list) before the overlay came up.
         if (ev.type == TouchEventType::Move) {
-            if ((ev.startY >= 730 && !_keyboardOpen) || ev.startY < 44) {
+            if ((ev.startY >= VIEW_BOTTOM && !_keyboardOpen) || ev.startY < contentY) {
                 return;
             }
         }
@@ -351,9 +352,9 @@ void UIEngine::update() {
         // 7. Current active view handles touch. The gesture must have started in the content area:
         // a drag/tap that began on the status bar or on the nav bar is an overlay gesture, not a
         // tap on the view (views treat Up as a click), and the overlays have already had their say.
-        int viewBottomLimit = _keyboardOpen ? 430 : 730;
-        if (!_quickMenuOpen && ev.y >= 44 && ev.y < viewBottomLimit &&
-            ev.startY >= 44 && ev.startY < 730) {
+        const int viewBottomLimit = _keyboardOpen ? 430 : VIEW_BOTTOM;
+        if (!_quickMenuOpen && ev.y >= contentY && ev.y < viewBottomLimit &&
+            ev.startY >= contentY && ev.startY < VIEW_BOTTOM) {
             if (_views[_currentViewIndex]->handleTouch(ev)) {
                 return;
             }
@@ -376,7 +377,8 @@ void UIEngine::render() {
         EPDDriver::getInstance().setRefreshMode(RefreshMode::Grayscale);
         gfx.fillScreen(TFT_WHITE);
 
-        drawStatusBar(gfx);
+        const bool statusBarEnabled = viewTop() > 0;
+        if (statusBarEnabled) drawStatusBar(gfx);
 
         if (_currentViewIndex >= 0 && _currentViewIndex < (int)_views.size()) {
             _views[_currentViewIndex]->draw(gfx);
@@ -389,6 +391,7 @@ void UIEngine::render() {
         }
 
         if (_quickMenuOpen) {
+            if (!statusBarEnabled) drawStatusBar(gfx);
             drawQuickMenu(gfx);
         }
 
@@ -419,11 +422,12 @@ void UIEngine::render() {
         EPDDriver::getInstance().flushRect(QM_X, QM_Y, QM_W, QM_H);
     }
 
-    if (_needsStatusRedraw && !_funcDrawerOpen && !_alarmPopupOpen) {
+    if (_needsStatusRedraw && (viewTop() > 0 || _quickMenuOpen) &&
+        !_funcDrawerOpen && !_alarmPopupOpen) {
         _needsStatusRedraw = false;
         drawStatusBar(gfx);
         // The quick panel covers the separator at y=43.
-        EPDDriver::getInstance().flushRect(0, 0, 480, _quickMenuOpen ? 43 : 44);
+        EPDDriver::getInstance().flushRect(0, 0, 480, _quickMenuOpen ? QM_Y : STATUS_BAR_HEIGHT);
     }
 
     if (_needsNavRedraw && !_keyboardOpen && !_quickMenuOpen && !_funcDrawerOpen && !_alarmPopupOpen) {
@@ -505,9 +509,8 @@ void drawBluetoothIcon(M5GFX& gfx, int cx, int cy, uint16_t color, int halfHeigh
 }
 
 void UIEngine::drawStatusBar(M5GFX& gfx) {
-    // Height: 44 px (Y: 0..43) - unchanged.
-    gfx.fillRect(0, 0, 480, 43, TFT_WHITE);
-    gfx.drawFastHLine(0, 43, 480, TFT_BLACK);
+    gfx.fillRect(0, 0, 480, STATUS_BAR_HEIGHT - 1, TFT_WHITE);
+    if (!_quickMenuOpen) gfx.drawFastHLine(0, STATUS_BAR_HEIGHT - 1, 480, TFT_BLACK);
 
     // 1. RTC Time (HH:MM) - size 2.5, shifted down (the GLCD glyphs only occupy rows 0..6 of the
     // 8-row cell, so a "middle" datum would leave them visibly high in the 44 px bar) and aligned
@@ -888,7 +891,7 @@ bool UIEngine::handleKeyboardTouch(const TouchEvent& ev) {
 
     // 2. Click outside the keyboard (Y < 430) closes the keyboard only if QuickMenu is not active
     if (!_quickMenuOpen && (ev.type == TouchEventType::Click || ev.type == TouchEventType::Up)) {
-        if (ev.y >= 44 && ev.y < 430) {
+        if (ev.y >= viewTop() && ev.y < 430) {
             closeKeyboard();
             return true;
         }
@@ -1380,17 +1383,18 @@ bool UIEngine::handleQuickMenuTouch(const TouchEvent& ev) {
 }
 
 // ---------------------------------------------------------------- function drawer
-// The drawer is the vertical mirror of the quick menu: full-bleed panel hanging from FD_TOP (the
+// The drawer is the vertical mirror of the quick menu: full-bleed panel hanging from the
 // top edge of the first box of the lists) all the way off the bottom of the screen, with a 2 px
 // border and an 18 px radius only on the open side (the top). The straight side bands below the
 // curve are wiped, exactly like the quick menu wipes its bottom ones.
 void UIEngine::drawFuncDrawer(M5GFX& gfx) {
-    const int panelH = 800 - FD_TOP + 2 * FD_R; // bottom corners fall off-screen
+    const int panelTop = viewBodyTop();
+    const int panelH = 800 - panelTop + 2 * FD_R; // bottom corners fall off-screen
 
-    gfx.fillRoundRect(0, FD_TOP, 480, panelH, FD_R, TFT_BLACK);
-    gfx.fillRoundRect(FD_T, FD_TOP + FD_T, 480 - 2 * FD_T, panelH - FD_T, FD_R - FD_T, TFT_WHITE);
-    gfx.fillRect(0, FD_TOP + FD_R + 1, FD_T, panelH - FD_R - 1, TFT_WHITE);
-    gfx.fillRect(480 - FD_T, FD_TOP + FD_R + 1, FD_T, panelH - FD_R - 1, TFT_WHITE);
+    gfx.fillRoundRect(0, panelTop, 480, panelH, FD_R, TFT_BLACK);
+    gfx.fillRoundRect(FD_T, panelTop + FD_T, 480 - 2 * FD_T, panelH - FD_T, FD_R - FD_T, TFT_WHITE);
+    gfx.fillRect(0, panelTop + FD_R + 1, FD_T, panelH - FD_R - 1, TFT_WHITE);
+    gfx.fillRect(480 - FD_T, panelTop + FD_R + 1, FD_T, panelH - FD_R - 1, TFT_WHITE);
 
     // Function cells, left to right then top to bottom, in catalogue order. The function already
     // on screen is inverted.
@@ -1399,7 +1403,7 @@ void UIEngine::drawFuncDrawer(M5GFX& gfx) {
         const int col = (int)(i % FD_COLS);
         const int row = (int)(i / FD_COLS);
         const int x = FD_COL_X + col * (FD_CELL_W + FD_COL_GAP);
-        const int y = FD_ROW1_Y + row * FD_ROW_STEP;
+        const int y = panelTop + 8 + row * FD_ROW_STEP;
         const bool active = (app.viewIndex == _currentViewIndex);
         const uint16_t bg = active ? TFT_BLACK : TFT_WHITE;
         const uint16_t fg = active ? TFT_WHITE : TFT_BLACK;
@@ -1425,7 +1429,8 @@ bool UIEngine::handleFuncDrawerTouch(const TouchEvent& ev) {
     if (ev.type != TouchEventType::Click && ev.type != TouchEventType::Up) return true;
 
     // A tap above the panel (status bar / view header stays visible) closes it.
-    if (ev.y < FD_TOP) {
+    const int panelTop = viewBodyTop();
+    if (ev.y < panelTop) {
         closeFuncDrawer();
         return true;
     }
@@ -1434,7 +1439,7 @@ bool UIEngine::handleFuncDrawerTouch(const TouchEvent& ev) {
         const int col = (int)(i % FD_COLS);
         const int row = (int)(i / FD_COLS);
         const int x = FD_COL_X + col * (FD_CELL_W + FD_COL_GAP);
-        const int y = FD_ROW1_Y + row * FD_ROW_STEP;
+        const int y = panelTop + 8 + row * FD_ROW_STEP;
         if (ev.x >= x && ev.x <= x + FD_CELL_W && ev.y >= y && ev.y <= y + FD_CELL_H) {
             selectApp(i);
             return true;

@@ -234,21 +234,20 @@ static std::vector<std::string> wrapText(const char* text, size_t maxCharsPerLin
     return lines;
 }
 
-// Chat pagination is height-driven, not a fixed count: the bubble area runs from y=84 down to the
-// compose bar (y=652), and each bubble is 32 + 20 px per wrapped line. Filling greedily packs as
-// many messages as physically fit (a full screen of short messages instead of a fixed 5).
+// Pack as many bubbles as fit between the view header and compose bar. Each bubble has a 32 px
+// header and reserves 20 px per wrapped text line.
 static std::vector<size_t> computeChatPageStarts(const std::vector<ChatMessage>& msgs) {
-    constexpr int TOP_Y = 84;
+    const int top = viewBodyTop();
     constexpr int BOTTOM_Y = 652;
 
     std::vector<size_t> starts;
     size_t i = 0;
     while (i < msgs.size()) {
         starts.push_back(i);
-        int y = TOP_Y;
+        int y = top;
         while (i < msgs.size()) {
             int boxH = 32 + (int)wrapText(msgs[i].text, BUBBLE_LINE_CHARS).size() * BUBBLE_LINE_H;
-            if (y + boxH > BOTTOM_Y && y > TOP_Y) break; // always show at least one bubble
+            if (y + boxH > BOTTOM_Y && y > top) break; // always show at least one bubble
             y += boxH + BUBBLE_GAP;
             ++i;
         }
@@ -380,34 +379,38 @@ std::vector<ConvItem> ViewChat::getConversationList() const {
 
 // Conversation list card geometry, shared by the draw and the touch path: 60 px cards with an 8 px
 // gap (the same spacing as the mesh node list) and the same 452 px box length used everywhere else.
-static constexpr int CONV_TOP_Y = 84;
 static constexpr int CONV_CARD_H = 60;
 static constexpr int CONV_CARD_STEP = CONV_CARD_H + 8;
 
+static size_t conversationPageSize() {
+    return 1 + (VIEW_BOTTOM - viewBodyTop() - CONV_CARD_H) / CONV_CARD_STEP;
+}
+
 void ViewChat::drawConversationList(M5GFX& gfx) {
-    gfx.fillRect(0, 44, 480, 686, TFT_WHITE);
+    const int top = viewTop();
+    gfx.fillRect(0, top, 480, VIEW_BOTTOM - top, TFT_WHITE);
 
     auto items = getConversationList();
 
-    constexpr size_t PAGE_SIZE = 9;
-    int totalPages = items.empty() ? 1 : (int)((items.size() + PAGE_SIZE - 1) / PAGE_SIZE);
+    const size_t pageSize = conversationPageSize();
+    int totalPages = items.empty() ? 1 : (int)((items.size() + pageSize - 1) / pageSize);
     if (s_listPage < 1) s_listPage = 1;
     if (s_listPage > totalPages) s_listPage = totalPages;
 
     // Header (dot-screen bar, black text). The title is inset 3 px from the card edge (x 14):
     // with the 1 px card border the text at 14 looked glued to / slightly left of the list boxes.
-    headerBackground(gfx, 44, 32);
-    gfx.drawFastHLine(0, 76, 480, TFT_BLACK);
+    headerBackground(gfx, top, VIEW_HEADER_HEIGHT);
+    gfx.drawFastHLine(0, top + VIEW_HEADER_HEIGHT, 480, TFT_BLACK);
     gfx.setTextColor(TFT_BLACK);
     gfx.setTextDatum(textdatum_t::middle_left);
     gfx.setTextSize(2);
-    gfx.drawString("CHAT", 18, 60);
+    gfx.drawString("CHAT", 18, top + VIEW_HEADER_HEIGHT / 2);
 
     // Page indicator [P/N] on the top right
     char pageText[16];
     snprintf(pageText, sizeof(pageText), "[%d/%d]", s_listPage, totalPages);
     gfx.setTextDatum(textdatum_t::middle_right);
-    gfx.drawString(pageText, 466, 60);
+    gfx.drawString(pageText, 466, top + VIEW_HEADER_HEIGHT / 2);
 
     if (items.empty()) {
         gfx.setTextColor(TFT_BLACK, TFT_WHITE);
@@ -417,10 +420,10 @@ void ViewChat::drawConversationList(M5GFX& gfx) {
         return;
     }
 
-    size_t startIdx = (size_t)(s_listPage - 1) * PAGE_SIZE;
-    size_t endIdx = std::min(startIdx + PAGE_SIZE, items.size());
+    size_t startIdx = (size_t)(s_listPage - 1) * pageSize;
+    size_t endIdx = std::min(startIdx + pageSize, items.size());
 
-    int y = CONV_TOP_Y;
+    int y = viewBodyTop();
     for (size_t i = startIdx; i < endIdx; ++i) {
         const auto& it = items[i];
         int cardH = CONV_CARD_H;
@@ -498,7 +501,8 @@ void ViewChat::drawConversationList(M5GFX& gfx) {
 }
 
 void ViewChat::drawChatMessages(M5GFX& gfx) {
-    gfx.fillRect(0, 44, 480, 686, TFT_WHITE);
+    const int top = viewTop();
+    gfx.fillRect(0, top, 480, VIEW_BOTTOM - top, TFT_WHITE);
 
     // Messages for active conversation
     std::vector<ChatMessage> msgs;
@@ -514,9 +518,9 @@ void ViewChat::drawChatMessages(M5GFX& gfx) {
         s_currentPage = totalPages;
     }
 
-    // Header Y: 44..76 (dot-screen bar, black text)
-    headerBackground(gfx, 44, 32);
-    gfx.drawFastHLine(0, 76, 480, TFT_BLACK);
+    // Conversation header (dot-screen bar, black text)
+    headerBackground(gfx, top, VIEW_HEADER_HEIGHT);
+    gfx.drawFastHLine(0, top + VIEW_HEADER_HEIGHT, 480, TFT_BLACK);
     gfx.setTextColor(TFT_BLACK);
     gfx.setTextDatum(textdatum_t::middle_left);
     gfx.setTextSize(2);
@@ -532,13 +536,13 @@ void ViewChat::drawChatMessages(M5GFX& gfx) {
         sanitizeDisplayText(n ? n->shortName : "", dmName, sizeof(dmName));
         snprintf(headerText, sizeof(headerText), "DM: %.16s", dmName[0] ? dmName : "NODE");
     }
-    gfx.drawString(headerText, 18, 60);
+    gfx.drawString(headerText, 18, top + VIEW_HEADER_HEIGHT / 2);
 
     // Page indicator [P/N] on the top right (aligned with the bubbles' right edge)
     char pageText[16];
     snprintf(pageText, sizeof(pageText), "[%d/%d]", s_currentPage, totalPages);
     gfx.setTextDatum(textdatum_t::middle_right);
-    gfx.drawString(pageText, 466, 60);
+    gfx.drawString(pageText, 466, top + VIEW_HEADER_HEIGHT / 2);
 
     if (msgs.empty()) {
         gfx.setTextColor(TFT_BLACK, TFT_WHITE);
@@ -550,7 +554,7 @@ void ViewChat::drawChatMessages(M5GFX& gfx) {
         size_t startIdx = pageStarts[(size_t)(s_currentPage - 1)];
         size_t endIdx = (s_currentPage < totalPages) ? pageStarts[(size_t)s_currentPage] : msgs.size();
 
-        int curY = 84; // first bubble 8 px under the header line, like the conversation list cards
+        int curY = viewBodyTop();
         for (size_t i = startIdx; i < endIdx; ++i) {
             const auto& msg = msgs[i];
             auto lines = wrapText(msg.text, BUBBLE_LINE_CHARS);
@@ -650,7 +654,8 @@ bool ViewChat::handleListTouch(const TouchEvent& ev) {
     // 1. Swipe Up -> Next page
     if (ev.type == TouchEventType::SwipeUp) {
         auto items = getConversationList();
-        int totalPages = items.empty() ? 1 : (int)((items.size() + 8) / 9);
+        const size_t pageSize = conversationPageSize();
+        int totalPages = items.empty() ? 1 : (int)((items.size() + pageSize - 1) / pageSize);
         if (s_listPage < totalPages) {
             s_listPage++;
             UIEngine::getInstance().requestFullRefresh();
@@ -670,15 +675,15 @@ bool ViewChat::handleListTouch(const TouchEvent& ev) {
     if (ev.type != TouchEventType::Click && ev.type != TouchEventType::Up) return false;
 
     auto items = getConversationList();
-    constexpr size_t PAGE_SIZE = 9;
-    int totalPages = items.empty() ? 1 : (int)((items.size() + PAGE_SIZE - 1) / PAGE_SIZE);
+    const size_t pageSize = conversationPageSize();
+    int totalPages = items.empty() ? 1 : (int)((items.size() + pageSize - 1) / pageSize);
     if (s_listPage < 1) s_listPage = 1;
     if (s_listPage > totalPages) s_listPage = totalPages;
 
-    size_t startIdx = (size_t)(s_listPage - 1) * PAGE_SIZE;
-    size_t endIdx = std::min(startIdx + PAGE_SIZE, items.size());
+    size_t startIdx = (size_t)(s_listPage - 1) * pageSize;
+    size_t endIdx = std::min(startIdx + pageSize, items.size());
 
-    int y = CONV_TOP_Y;
+    int y = viewBodyTop();
     for (size_t i = startIdx; i < endIdx; ++i) {
         if (ev.y >= y && ev.y <= y + CONV_CARD_H) {
             if (items[i].isChannel) {
@@ -734,8 +739,8 @@ bool ViewChat::scrollPage(int8_t direction) {
 
     if (s_mode == ChatMode::ConversationList) {
         auto items = getConversationList();
-        constexpr size_t PAGE_SIZE = 9;
-        int totalPages = items.empty() ? 1 : (int)((items.size() + PAGE_SIZE - 1) / PAGE_SIZE);
+        const size_t pageSize = conversationPageSize();
+        int totalPages = items.empty() ? 1 : (int)((items.size() + pageSize - 1) / pageSize);
         if (s_listPage < 1) s_listPage = 1;
         if (s_listPage > totalPages) s_listPage = totalPages;
         const int next = s_listPage + ((direction > 0) ? 1 : -1);
@@ -797,7 +802,8 @@ bool ViewChat::handleChatTouch(const TouchEvent& ev) {
     if (ev.type != TouchEventType::Click && ev.type != TouchEventType::Up) return false;
 
     // 3. Tap Header to go back to conversation list
-    if (ev.y >= 44 && ev.y <= 76) {
+    const int top = viewTop();
+    if (ev.y >= top && ev.y <= top + VIEW_HEADER_HEIGHT) {
         returnToList();
         return true;
     }

@@ -8,12 +8,21 @@
 
 namespace MonoMesh {
 
+static constexpr int NODE_CARD_H = 80;
+
+static int nodeCardStep() { return NODE_CARD_H + (viewTop() == 0 ? 7 : 8); }
+
+static size_t nodePageSize() {
+    return 1 + (VIEW_BOTTOM - viewBodyTop() - NODE_CARD_H) / nodeCardStep();
+}
+
 void ViewNodes::onEnter() {
     _modalOpen = false;
     _tracerouteOpen = false;
     _selectedNodeNum = 0;
     const auto& nodes = MeshService::getInstance().getNodes();
-    int totalPages = nodes.empty() ? 1 : (int)((nodes.size() + 6) / 7);
+    const size_t pageSize = nodePageSize();
+    int totalPages = nodes.empty() ? 1 : (int)((nodes.size() + pageSize - 1) / pageSize);
     if (_currentPage < 1) _currentPage = 1;
     if (_currentPage > totalPages) _currentPage = totalPages;
 }
@@ -46,8 +55,8 @@ bool ViewNodes::scrollPage(int8_t direction) {
     if (_modalOpen || _tracerouteOpen) return false;
 
     const auto& nodes = MeshService::getInstance().getNodes();
-    constexpr size_t PAGE_SIZE = 7;
-    int totalPages = nodes.empty() ? 1 : (int)((nodes.size() + PAGE_SIZE - 1) / PAGE_SIZE);
+    const size_t pageSize = nodePageSize();
+    int totalPages = nodes.empty() ? 1 : (int)((nodes.size() + pageSize - 1) / pageSize);
     if (_currentPage < 1) _currentPage = 1;
     if (_currentPage > totalPages) _currentPage = totalPages;
     const int next = _currentPage + ((direction > 0) ? 1 : -1);
@@ -217,29 +226,30 @@ void ViewNodes::drawTraceroutePanel(M5GFX& gfx) {
 }
 
 void ViewNodes::draw(M5GFX& gfx) {
-    gfx.fillRect(0, 44, 480, 686, TFT_WHITE);
+    const int top = viewTop();
+    gfx.fillRect(0, top, 480, VIEW_BOTTOM - top, TFT_WHITE);
 
     const auto& nodes = MeshService::getInstance().getNodes();
-    constexpr size_t PAGE_SIZE = 7;
-    int totalPages = nodes.empty() ? 1 : (int)((nodes.size() + PAGE_SIZE - 1) / PAGE_SIZE);
+    const size_t pageSize = nodePageSize();
+    int totalPages = nodes.empty() ? 1 : (int)((nodes.size() + pageSize - 1) / pageSize);
     if (_currentPage < 1) _currentPage = 1;
     if (_currentPage > totalPages) _currentPage = totalPages;
 
     // Header (dot-screen bar, black text)
-    headerBackground(gfx, 44, 32);
-    gfx.drawFastHLine(0, 76, 480, TFT_BLACK);
+    headerBackground(gfx, top, VIEW_HEADER_HEIGHT);
+    gfx.drawFastHLine(0, top + VIEW_HEADER_HEIGHT, 480, TFT_BLACK);
     gfx.setTextColor(TFT_BLACK);
     gfx.setTextDatum(textdatum_t::middle_left);
     gfx.setTextSize(2);
     char headerText[48];
     snprintf(headerText, sizeof(headerText), "MESH NODES (%u)", (unsigned)nodes.size());
-    gfx.drawString(headerText, 18, 60);
+    gfx.drawString(headerText, 18, top + VIEW_HEADER_HEIGHT / 2);
 
     // Page indicator [P/N] on the top right
     char pageText[16];
     snprintf(pageText, sizeof(pageText), "[%d/%d]", _currentPage, totalPages);
     gfx.setTextDatum(textdatum_t::middle_right);
-    gfx.drawString(pageText, 466, 60);
+    gfx.drawString(pageText, 466, top + VIEW_HEADER_HEIGHT / 2);
 
     // List of Nodes
     if (nodes.empty()) {
@@ -248,18 +258,17 @@ void ViewNodes::draw(M5GFX& gfx) {
         gfx.setTextSize(2);
         gfx.drawString("No active nodes", 240, 320);
     } else {
-        size_t startIdx = (size_t)(_currentPage - 1) * PAGE_SIZE;
-        size_t endIdx = std::min(startIdx + PAGE_SIZE, nodes.size());
+        size_t startIdx = (size_t)(_currentPage - 1) * pageSize;
+        size_t endIdx = std::min(startIdx + pageSize, nodes.size());
 
-        // Same 8 px gap under the header line as the chat list (first card at y=84).
-        int startY = 84;
+        const int startY = viewBodyTop();
         for (size_t i = startIdx; i < endIdx; ++i) {
             const auto& node = nodes[i];
             int cardIndexOnPage = (int)(i - startIdx);
-            int cardY = startY + cardIndexOnPage * 88;
+            int cardY = startY + cardIndexOnPage * nodeCardStep();
 
-        gfx.drawRoundRect(14, cardY, 452, 80, 6, TFT_BLACK);
-        gfx.fillRoundRect(16, cardY + 2, 448, 76, 4, TFT_WHITE);
+        gfx.drawRoundRect(14, cardY, 452, NODE_CARD_H, 6, TFT_BLACK);
+        gfx.fillRoundRect(16, cardY + 2, 448, NODE_CARD_H - 4, 4, TFT_WHITE);
 
         // Short Name badge (pure black on white with bold border for maximum contrast). The name
         // comes from the peer: sanitize it and clip it to the badge, or a longer-than-4 name would
@@ -457,7 +466,8 @@ bool ViewNodes::handleTouch(const TouchEvent& ev) {
     // Swipe Up -> Next page
     if (ev.type == TouchEventType::SwipeUp) {
         const auto& nodes = MeshService::getInstance().getNodes();
-        int totalPages = nodes.empty() ? 1 : (int)((nodes.size() + 6) / 7);
+        const size_t pageSize = nodePageSize();
+        int totalPages = nodes.empty() ? 1 : (int)((nodes.size() + pageSize - 1) / pageSize);
         if (_currentPage < totalPages) {
             _currentPage++;
             UIEngine::getInstance().requestFullRefresh();
@@ -478,20 +488,19 @@ bool ViewNodes::handleTouch(const TouchEvent& ev) {
 
     // Tapped a node card in the list
     const auto& nodes = MeshService::getInstance().getNodes();
-    constexpr size_t PAGE_SIZE = 7;
-    int totalPages = nodes.empty() ? 1 : (int)((nodes.size() + PAGE_SIZE - 1) / PAGE_SIZE);
+    const size_t pageSize = nodePageSize();
+    int totalPages = nodes.empty() ? 1 : (int)((nodes.size() + pageSize - 1) / pageSize);
     if (_currentPage < 1) _currentPage = 1;
     if (_currentPage > totalPages) _currentPage = totalPages;
 
-    size_t startIdx = (size_t)(_currentPage - 1) * PAGE_SIZE;
-    size_t endIdx = std::min(startIdx + PAGE_SIZE, nodes.size());
+    size_t startIdx = (size_t)(_currentPage - 1) * pageSize;
+    size_t endIdx = std::min(startIdx + pageSize, nodes.size());
 
-    // Same 8 px gap under the header line as the chat list (first card at y=84).
-    int startY = 84;
+    const int startY = viewBodyTop();
     for (size_t i = startIdx; i < endIdx; ++i) {
         int cardIndexOnPage = (int)(i - startIdx);
-        int cardY = startY + cardIndexOnPage * 88;
-        if (ev.y >= cardY && ev.y <= cardY + 80) {
+        int cardY = startY + cardIndexOnPage * nodeCardStep();
+        if (ev.y >= cardY && ev.y < cardY + NODE_CARD_H) {
             _selectedNodeNum = nodes[i].nodeNum;
             _modalOpen = true;
             UIEngine::getInstance().requestFullRefresh();

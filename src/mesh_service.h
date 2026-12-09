@@ -338,6 +338,8 @@ public:
     // palette is applied by the renderer at runtime (FLAG_DARK is ignored).
     bool getMapDarkTheme() const { return _mapDarkTheme; }
     void setMapDarkTheme(bool en) { _mapDarkTheme = en; }
+    bool showStatusBar() const { return _showStatusBar; }
+    void setShowStatusBar(bool visible) { _showStatusBar = visible; }
     bool getClockFlip180() const { return _clockFlip180; }
     void setClockFlip180(bool en) { _clockFlip180 = en; }
     // Broadcast intervals (seconds). 0 = disabled for position/NeighborInfo; NodeInfo and telemetry
@@ -420,6 +422,7 @@ private:
     bool _clockLandscape = true; // clock face orientation (default landscape)
     bool _clockFlip180 = false;  // clock face upside down (180°, for an inverted wall mount)
     bool _mapDarkTheme = false;  // map view: inverted palette (device setting)
+    bool _showStatusBar = true;
     uint8_t _dutyCyclePct = 0;   // 0 = region default, 100 = override (no limit)
     RebroadcastMode _rebroadcastMode = RebroadcastMode::All;
     // True while the SX1262 is parked in sleep by the CLOCK power mode: no radio register may be

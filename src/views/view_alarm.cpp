@@ -16,13 +16,18 @@ namespace {
 
 // ---- list geometry ----
 constexpr int CARD_H = 60;
-constexpr int CARD_STEP = 68; // 8 px gap, same as the chat/node lists
-constexpr int LIST_PAGE_SIZE = 8;
 constexpr int SWITCH_X = CONTENT_X + CONTENT_W - 16 - 76; // switch tap zone starts here
 constexpr int FAB_CX = 428;
 constexpr int FAB_CY = 678;
 constexpr int FAB_R = 30;
+constexpr int FAB_TOUCH_TOP = FAB_CY - FAB_R - 6;
 constexpr int TIME_RIGHT = 356;
+
+int alarmCardStep() { return CARD_H + (viewTop() == 0 ? 7 : 8); }
+
+size_t alarmPageSize() {
+    return 1 + (FAB_TOUCH_TOP - viewBodyTop() - CARD_H) / alarmCardStep();
+}
 
 // ---- editor rows ----
 enum class EditRow : uint8_t { Name = 0, Time, Repeat, Date, Days, Backlight, WakeFromOff, Ringtone, Delete };
@@ -38,7 +43,7 @@ const char* DAY_LABELS[7] = {"M", "T", "W", "T", "F", "S", "S"}; // Monday first
 
 int buildEditRows(const AlarmRecord& a, int* ys, int* hs, EditRow* kinds) {
     int n = 0;
-    int y = CONTENT_TOP;
+    int y = viewBodyTop();
     auto add = [&](EditRow kind, int h) {
         kinds[n] = kind;
         ys[n] = y;
@@ -200,7 +205,8 @@ bool ViewAlarm::scrollPage(int8_t direction) {
     }
     // BtnA/BtnB page the list up/down.
     const size_t count = AlarmService::getInstance().alarms().size();
-    int total = (int)((count + LIST_PAGE_SIZE - 1) / LIST_PAGE_SIZE);
+    const size_t pageSize = alarmPageSize();
+    int total = (int)((count + pageSize - 1) / pageSize);
     if (total < 1) total = 1;
     if (_listPage > total) _listPage = total;
     const int next = _listPage + ((direction > 0) ? 1 : -1);
@@ -282,11 +288,12 @@ void ViewAlarm::draw(M5GFX& gfx) {
 }
 
 void ViewAlarm::drawList(M5GFX& gfx) {
-    gfx.fillRect(0, 44, 480, 686, TFT_WHITE);
+    gfx.fillRect(0, viewTop(), 480, viewHeight(), TFT_WHITE);
     header(gfx, "ALARMS");
 
     const auto& alarms = AlarmService::getInstance().alarms();
-    int totalPages = (int)((alarms.size() + LIST_PAGE_SIZE - 1) / LIST_PAGE_SIZE);
+    const size_t pageSize = alarmPageSize();
+    int totalPages = (int)((alarms.size() + pageSize - 1) / pageSize);
     if (totalPages < 1) totalPages = 1;
     if (_listPage < 1) _listPage = 1;
     if (_listPage > totalPages) _listPage = totalPages;
@@ -296,7 +303,7 @@ void ViewAlarm::drawList(M5GFX& gfx) {
     gfx.setTextColor(TFT_BLACK);
     gfx.setTextDatum(textdatum_t::middle_right);
     gfx.setTextSize(2);
-    gfx.drawString(pageText, 466, HEADER_Y + HEADER_H / 2);
+    gfx.drawString(pageText, 466, viewTop() + VIEW_HEADER_HEIGHT / 2);
 
     if (alarms.empty()) {
         gfx.setTextColor(TFT_BLACK, TFT_WHITE);
@@ -307,14 +314,13 @@ void ViewAlarm::drawList(M5GFX& gfx) {
         gfx.drawString("Tap + to add one", 240, 350);
     }
 
-    const size_t startIdx = (size_t)(_listPage - 1) * LIST_PAGE_SIZE;
-    const size_t endIdx = (startIdx + LIST_PAGE_SIZE < alarms.size()) ? startIdx + LIST_PAGE_SIZE
-                                                                      : alarms.size();
+    const size_t startIdx = (size_t)(_listPage - 1) * pageSize;
+    const size_t endIdx = std::min(startIdx + pageSize, alarms.size());
     for (size_t i = startIdx; i < endIdx; ++i) {
         const AlarmRecord& a = alarms[i];
         const uint16_t bg = a.enabled ? TFT_BLACK : TFT_WHITE;
         const uint16_t fg = a.enabled ? TFT_WHITE : TFT_BLACK;
-        const int y = CONTENT_TOP + (int)(i - startIdx) * CARD_STEP;
+        const int y = viewBodyTop() + (int)(i - startIdx) * alarmCardStep();
 
         gfx.drawRoundRect(CONTENT_X, y, CONTENT_W, CARD_H, 6, TFT_BLACK);
         gfx.fillRoundRect(CONTENT_X + 2, y + 2, CONTENT_W - 4, CARD_H - 4, 4, bg);
@@ -350,7 +356,7 @@ void ViewAlarm::drawList(M5GFX& gfx) {
 }
 
 void ViewAlarm::drawEditor(M5GFX& gfx) {
-    gfx.fillRect(0, 44, 480, 686, TFT_WHITE);
+    gfx.fillRect(0, viewTop(), 480, viewHeight(), TFT_WHITE);
     header(gfx, "EDIT ALARM");
 
     int ys[10], hs[10];
@@ -454,7 +460,8 @@ bool ViewAlarm::handleListTouch(const TouchEvent& ev) {
     // Swipe Up -> Next page
     if (ev.type == TouchEventType::SwipeUp) {
         const size_t count = AlarmService::getInstance().alarms().size();
-        int totalPages = (int)((count + LIST_PAGE_SIZE - 1) / LIST_PAGE_SIZE);
+        const size_t pageSize = alarmPageSize();
+        int totalPages = (int)((count + pageSize - 1) / pageSize);
         if (totalPages < 1) totalPages = 1;
         if (_listPage < totalPages) {
             _listPage++;
@@ -477,22 +484,22 @@ bool ViewAlarm::handleListTouch(const TouchEvent& ev) {
 
     // Floating + (square hit box a little larger than the circle).
     if (ev.x >= FAB_CX - FAB_R - 6 && ev.x <= FAB_CX + FAB_R + 6 &&
-        ev.y >= FAB_CY - FAB_R - 6 && ev.y <= FAB_CY + FAB_R + 6) {
+        ev.y >= FAB_TOUCH_TOP && ev.y <= FAB_CY + FAB_R + 6) {
         openEditor(-1);
         return true;
     }
 
     const auto& alarms = AlarmService::getInstance().alarms();
-    const size_t startIdx = (size_t)(_listPage - 1) * LIST_PAGE_SIZE;
-    const size_t endIdx = (startIdx + LIST_PAGE_SIZE < alarms.size()) ? startIdx + LIST_PAGE_SIZE
-                                                                      : alarms.size();
+    const size_t pageSize = alarmPageSize();
+    const size_t startIdx = (size_t)(_listPage - 1) * pageSize;
+    const size_t endIdx = std::min(startIdx + pageSize, alarms.size());
     for (size_t i = startIdx; i < endIdx; ++i) {
-        const int y = CONTENT_TOP + (int)(i - startIdx) * CARD_STEP;
+        const int y = viewBodyTop() + (int)(i - startIdx) * alarmCardStep();
         if (!inRect(ev, CONTENT_X, y, CONTENT_W, CARD_H)) continue;
         if (ev.x >= SWITCH_X) {
             AlarmService::getInstance().setEnabled(i, !alarms[i].enabled);
             drawList(M5.Display);
-            EPDDriver::getInstance().flushRect(0, HEADER_Y, 480, 686);
+            EPDDriver::getInstance().flushRect(0, viewTop(), 480, viewHeight());
         } else {
             openEditor((int)i);
         }
@@ -629,7 +636,7 @@ bool ViewAlarm::handleModalTouch(const TouchEvent& ev) {
             }
             _modal = Modal::None;
             drawEditor(M5.Display);
-            EPDDriver::getInstance().flushRectGrayscale(0, HEADER_Y, 480, 686);
+            EPDDriver::getInstance().flushRectGrayscale(0, viewTop(), 480, viewHeight());
             return true;
         }
         case Modal::Time: {
@@ -654,7 +661,7 @@ bool ViewAlarm::handleModalTouch(const TouchEvent& ev) {
             if (TimePicker::hitCancel(ev)) {
                 _modal = Modal::None;
                 drawEditor(M5.Display);
-                EPDDriver::getInstance().flushRectGrayscale(0, HEADER_Y, 480, 686);
+                EPDDriver::getInstance().flushRectGrayscale(0, viewTop(), 480, viewHeight());
                 return true;
             }
             if (TimePicker::hitOk(ev)) {
@@ -663,7 +670,7 @@ bool ViewAlarm::handleModalTouch(const TouchEvent& ev) {
                 applyEdit();
                 _modal = Modal::None;
                 drawEditor(M5.Display);
-                EPDDriver::getInstance().flushRectGrayscale(0, HEADER_Y, 480, 686);
+                EPDDriver::getInstance().flushRectGrayscale(0, viewTop(), 480, viewHeight());
                 return true;
             }
             return true;
@@ -690,7 +697,7 @@ bool ViewAlarm::handleModalTouch(const TouchEvent& ev) {
             if (DatePicker::hitCancel(ev)) {
                 _modal = Modal::None;
                 drawEditor(M5.Display);
-                EPDDriver::getInstance().flushRectGrayscale(0, HEADER_Y, 480, 686);
+                EPDDriver::getInstance().flushRectGrayscale(0, viewTop(), 480, viewHeight());
                 return true;
             }
             if (DatePicker::hitOk(ev)) {
@@ -700,7 +707,7 @@ bool ViewAlarm::handleModalTouch(const TouchEvent& ev) {
                 applyEdit();
                 _modal = Modal::None;
                 drawEditor(M5.Display);
-                EPDDriver::getInstance().flushRectGrayscale(0, HEADER_Y, 480, 686);
+                EPDDriver::getInstance().flushRectGrayscale(0, viewTop(), 480, viewHeight());
                 return true;
             }
             return true;
@@ -719,7 +726,7 @@ bool ViewAlarm::handleModalTouch(const TouchEvent& ev) {
             } else if (confirmHitCancel(ev) || !inConfirmCard(ev)) {
                 _modal = Modal::None;
                 drawEditor(M5.Display);
-                EPDDriver::getInstance().flushRectGrayscale(0, HEADER_Y, 480, 686);
+                EPDDriver::getInstance().flushRectGrayscale(0, viewTop(), 480, viewHeight());
             }
             return true;
         }

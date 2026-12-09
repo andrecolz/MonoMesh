@@ -25,15 +25,11 @@ namespace SWSettings {
 // has the same box length.
 constexpr int CONTENT_X = 14;
 constexpr int CONTENT_W = 452;
-constexpr int CONTENT_TOP = 84;      // first row: header line at 76 + the 8 px gap of the chat cards
-constexpr int CONTENT_BOTTOM = 729;  // nav bar starts at 730
 constexpr int GAP = 6;
 constexpr int ROW_H = 56;            // standard row (toggle / stepper / value / action)
 constexpr int SLIDER_H = 72;         // slider and SD card rows
 constexpr int ROOT_ROW_H = 64;       // category list rows (no subtitle: shorter than before)
 constexpr int ROOT_GAP = 8;          // same spacing as the mesh node cards (80 + 8)
-constexpr int HEADER_Y = 44;
-constexpr int HEADER_H = 32;
 constexpr int CORNER = 6;
 constexpr int MAX_ROWS = 12;
 
@@ -67,7 +63,7 @@ inline int rowHeight(RowKind k) {
 
 // Fills `out` with the on-screen rect of every row, in the order they are drawn.
 inline int layoutRows(const RowDef* defs, int n, RowRect* out) {
-    int y = CONTENT_TOP;
+    int y = viewBodyTop();
     for (int i = 0; i < n && i < MAX_ROWS; ++i) {
         out[i].y = y;
         out[i].h = rowHeight(defs[i].kind);
@@ -80,12 +76,13 @@ inline int layoutRows(const RowDef* defs, int n, RowRect* out) {
 // page count. Hidden rows have zero height for both drawing and hit testing.
 inline int layoutPagedRows(const RowDef* defs, int n, int page, RowRect* out = nullptr) {
     int current = 0;
-    int y = CONTENT_TOP;
+    const int top = viewBodyTop();
+    int y = top;
     for (int i = 0; i < n; ++i) {
         const int h = rowHeight(defs[i].kind);
-        if (y + h > CONTENT_BOTTOM + 1) {
+        if (y + h > VIEW_BOTTOM) {
             ++current;
-            y = CONTENT_TOP;
+            y = top;
         }
         if (out) {
             out[i].y = y;
@@ -291,14 +288,15 @@ inline void sdCardRow(M5GFX& g, const RowRect& r, const char* value, float fract
 // used to sit on the right cluttered the bar without adding anything.
 // Gray bar (black dot screen, black text) like every other view header.
 inline void header(M5GFX& g, const char* title) {
-    headerBackground(g, HEADER_Y, HEADER_H);
-    g.drawFastHLine(0, HEADER_Y + HEADER_H, 480, TFT_BLACK);
+    const int top = viewTop();
+    headerBackground(g, top, VIEW_HEADER_HEIGHT);
+    g.drawFastHLine(0, top + VIEW_HEADER_HEIGHT, 480, TFT_BLACK);
     g.setTextColor(TFT_BLACK);
     g.setTextDatum(textdatum_t::middle_left);
     g.setTextSize(2);
     // Header text: 4 px inside the card edge (CONTENT_X), so it lines up with the card content and
     // not with the 1 px border.
-    g.drawString(title, CONTENT_X + 4, HEADER_Y + HEADER_H / 2);
+    g.drawString(title, CONTENT_X + 4, top + VIEW_HEADER_HEIGHT / 2);
 }
 
 // ---------------------------------------------------------------- category icons

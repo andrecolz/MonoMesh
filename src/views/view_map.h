@@ -16,7 +16,7 @@ namespace MonoMesh {
 //  * tiles come from a packed .mmap container (see map_pack.h) or, as a
 //    fallback, from the legacy /tiles/z/x/y.png tree;
 //  * dragging shifts the canvas and republishes to the panel only the strip
-//    that the shift uncovered, instead of the full 480x583 area;
+//    that the shift uncovered, instead of the full map area;
 //  * the 4-level "settling" pass ~1 s after the finger stops still refreshes the
 //    whole area (that is how the panel's half-mode update works).
 class ViewMap : public ViewBase {
@@ -35,14 +35,8 @@ public:
 
 private:
     // ---- geometry, shared by draw() and handleTouch() so the hit boxes cannot drift ----
-    static constexpr int MAP_VIEW_Y = 44;              // the status bar occupies 0..43
-    static constexpr int HDR_H = 32;                   // map header: 44..75, line at 76 like every view
-    static constexpr int MAP_TOP = MAP_VIEW_Y + HDR_H + 1; // first tile row: 77, flush under the header line
-    static constexpr int MAP_BOTTOM = 729;             // nav bar starts at 730
-    static constexpr int MAP_H = MAP_BOTTOM - MAP_TOP + 1; // map area + info card (flush range)
+    static int mapTop() { return viewTop() + VIEW_HEADER_HEIGHT + 1; }
     static constexpr int MAP_CX = 240;
-    static constexpr int MAP_CY = 368;                 // centre of the free area 77..659
-    static constexpr int MAP_TILE_BOTTOM = 659;        // info card starts at 660
     static constexpr int CARD_Y = 660;
     static constexpr int CARD_H = 60;
     static constexpr int FAB_X = 412;
@@ -65,9 +59,8 @@ private:
     // Canvas space: same as screen space but with the origin on the first map row.
     // The canvas stops at the last map row: the info card below (CARD_Y..) is drawn
     // straight on the display, so a pan publish can never overwrite it.
-    static constexpr int CV_H = MAP_TILE_BOTTOM - MAP_TOP + 1;
-    static constexpr int CV_CY = MAP_CY - MAP_TOP;
-    static constexpr int CV_TILE_BOTTOM = MAP_TILE_BOTTOM - MAP_TOP;
+    int canvasHeight() const { return _canvas.height(); }
+    int canvasCenterY() const { return canvasHeight() / 2; }
 
     enum SlotState : uint8_t {
         SLOT_EMPTY = 0,

@@ -439,6 +439,7 @@ bool MeshService::init() {
         _powerBtnAction = (cfg.powerBtnAction <= 3) ? cfg.powerBtnAction : 1;
         _clockLandscape = cfg.clockLandscape;
         _mapDarkTheme = cfg.mapDarkTheme;
+        _showStatusBar = cfg.showStatusBar;
         _clockFlip180 = cfg.clockFlip180;
         _nodeRole = static_cast<NodeRole>(cfg.nodeRole);
         _nodeInfoIntervalSec = cfg.nodeInfoIntervalSec > 0 ? cfg.nodeInfoIntervalSec : 10800;
@@ -4371,6 +4372,7 @@ void MeshService::saveConfig(bool withNodes) {
     cfg.antiGhostThreshold = _antiGhostThreshold;
     cfg.clockLandscape = _clockLandscape;
     cfg.mapDarkTheme = _mapDarkTheme;
+    cfg.showStatusBar = _showStatusBar;
     cfg.clockFlip180 = _clockFlip180;
     cfg.nodeRole = static_cast<uint8_t>(_nodeRole);
     cfg.nodeInfoIntervalSec = _nodeInfoIntervalSec;

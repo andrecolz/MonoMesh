@@ -8,6 +8,15 @@
 
 namespace MonoMesh {
 
+constexpr int STATUS_BAR_HEIGHT = 44;
+constexpr int VIEW_HEADER_HEIGHT = 32;
+constexpr int VIEW_BODY_OFFSET = VIEW_HEADER_HEIGHT + 8;
+constexpr int VIEW_BOTTOM = 730; // exclusive, where the bottom navigation begins
+
+int viewTop();
+inline int viewBodyTop() { return viewTop() + VIEW_BODY_OFFSET; }
+inline int viewHeight() { return VIEW_BOTTOM - viewTop(); }
+
 // Network texts (node names, status strings, message bodies, channel labels learned from peers) and
 // the values recovered from config.json/NVS are untrusted byte sequences. The GLCD font of M5GFX
 // maps every byte 0x00..0xFF to a glyph and shifts 0xB0..0xFF by one for CP437 compatibility, so

@@ -55,29 +55,31 @@ static constexpr const char* ROOT_LABELS[] = {
     "SYSTEM", "RADIO", "CHANNELS", "NODE", "MESH", "DATE & TIME", "STORAGE & INFO", "WI-FI", "BLUETOOTH"
 };
 static constexpr int ROOT_COUNT = sizeof(ROOT_LABELS) / sizeof(ROOT_LABELS[0]);
-static_assert(CONTENT_TOP + ROOT_COUNT * (ROOT_ROW_H + ROOT_GAP) - ROOT_GAP <= CONTENT_BOTTOM,
+static_assert(STATUS_BAR_HEIGHT + VIEW_BODY_OFFSET + ROOT_COUNT * (ROOT_ROW_H + ROOT_GAP) - ROOT_GAP <= VIEW_BOTTOM,
               "Settings categories must fit above the navigation bar");
 
-static constexpr size_t WIFI_NETWORKS_PER_PAGE = 6;
-static constexpr int WIFI_ACTION_Y = CONTENT_TOP + 2 * (ROW_H + GAP);
+static constexpr int WIFI_ACTION_OFFSET = 2 * (ROW_H + GAP);
 static constexpr int WIFI_ACTION_W = 118;
 static constexpr int WIFI_WPS_X = CONTENT_X + WIFI_ACTION_W + GAP;
 static constexpr int WIFI_SAVED_X = WIFI_WPS_X + WIFI_ACTION_W + GAP;
 static constexpr int WIFI_SAVED_W = CONTENT_X + CONTENT_W - WIFI_SAVED_X;
-static constexpr int WIFI_PANEL_Y = WIFI_ACTION_Y + ROW_H + GAP;
+static constexpr int WIFI_PANEL_OFFSET = WIFI_ACTION_OFFSET + ROW_H + GAP;
 static constexpr int WIFI_PANEL_HEADER_H = 38;
 static constexpr int WIFI_MESSAGE_H = 38;
 static constexpr int WIFI_NETWORK_H = 56;
 static constexpr int WIFI_PAGE_BUTTON_W = 48;
 static constexpr int WIFI_NEXT_X = CONTENT_X + CONTENT_W - WIFI_PAGE_BUTTON_W - GAP;
 static constexpr int WIFI_PREV_X = WIFI_NEXT_X - WIFI_PAGE_BUTTON_W - GAP;
-static_assert(WIFI_PANEL_Y + WIFI_PANEL_HEADER_H + WIFI_MESSAGE_H +
-              WIFI_NETWORKS_PER_PAGE * WIFI_NETWORK_H <= CONTENT_BOTTOM,
-              "Wi-Fi networks must fit above the navigation bar");
+static int wifiActionY() { return viewBodyTop() + WIFI_ACTION_OFFSET; }
+static int wifiPanelY() { return viewBodyTop() + WIFI_PANEL_OFFSET; }
+
+static size_t wifiNetworksPerPage() {
+    return (VIEW_BOTTOM - wifiPanelY() - WIFI_PANEL_HEADER_H - WIFI_MESSAGE_H) / WIFI_NETWORK_H;
+}
 
 static RowRect connectivityRow(int index) {
     RowRect row;
-    row.y = CONTENT_TOP + index * (ROW_H + GAP);
+    row.y = viewBodyTop() + index * (ROW_H + GAP);
     return row;
 }
 
@@ -88,7 +90,8 @@ static const RowDef SYSTEM_ROWS[] = {
     {RowKind::Toggle, "Map dark theme"}, // 3
     {RowKind::Value, "Buzzer mode"},     // 4
     {RowKind::Value, "Clock face"},      // 5
-    {RowKind::Value, "Power button"}     // 6
+    {RowKind::Value, "Power button"},    // 6
+    {RowKind::Toggle, "Status bar"}     // 7
 };
 static constexpr int SYSTEM_N = sizeof(SYSTEM_ROWS) / sizeof(SYSTEM_ROWS[0]);
 
@@ -298,7 +301,7 @@ void ViewSettings::update() {
     if (_partialCount >= 30 && _modal == Modal::None && !UIEngine::getInstance().isKeyboardOpen() &&
         (millis() - _lastInteractionMs) > 1500) {
         _partialCount = 0;
-        EPDDriver::getInstance().flushRectGrayscale(0, HEADER_Y, 480, 686);
+        EPDDriver::getInstance().flushRectGrayscale(0, viewTop(), 480, viewHeight());
     }
 }
 
@@ -372,7 +375,7 @@ void ViewSettings::gotoPage(Page page, int systemPage) {
 // Repaint the content area with the 4-level waveform: used when a modal closes (its card and black
 // buttons would ghost under a 1-bit partial) without paying a full quality pass.
 void ViewSettings::flushContentGrayscale() {
-    EPDDriver::getInstance().flushRectGrayscale(0, HEADER_Y, 480, 686);
+    EPDDriver::getInstance().flushRectGrayscale(0, viewTop(), 480, viewHeight());
 }
 
 void ViewSettings::flushRow(const RowRect& r) {
@@ -413,7 +416,7 @@ void ViewSettings::drawPage(M5GFX& gfx, int onlyRow) {
         // Clear header + content before painting a whole page. Without this the previous page's rows
         // stayed in the framebuffer wherever the new page has no card (the gaps between rows, below
         // the last one...), and the two screens showed through each other as two overlapping layers.
-        gfx.fillRect(0, HEADER_Y, 480, 686, TFT_WHITE);
+        gfx.fillRect(0, viewTop(), 480, viewHeight(), TFT_WHITE);
     }
     switch (_page) {
         case Page::Root: drawRoot(gfx, onlyRow); break;
@@ -438,7 +441,7 @@ void ViewSettings::drawRoot(M5GFX& gfx, int onlyRow) {
 
     for (int i = 0; i < ROOT_COUNT; ++i) {
         if (onlyRow >= 0 && onlyRow != i) continue;
-        const int y = CONTENT_TOP + i * (ROOT_ROW_H + ROOT_GAP);
+        const int y = viewBodyTop() + i * (ROOT_ROW_H + ROOT_GAP);
         card(gfx, CONTENT_X, y, CONTENT_W, ROOT_ROW_H);
         const int cy = y + ROOT_ROW_H / 2;
         if (i == int(Page::Wifi) - 1) {
@@ -487,7 +490,7 @@ static void formatSsid(const char* ssid, char* label, size_t size) {
 }
 
 static int wifiFirstNetworkY(const ConnectivityService& connectivity) {
-    return WIFI_PANEL_Y + WIFI_PANEL_HEADER_H + (wifiPanelMessage(connectivity)[0] ? WIFI_MESSAGE_H : 0);
+    return wifiPanelY() + WIFI_PANEL_HEADER_H + (wifiPanelMessage(connectivity)[0] ? WIFI_MESSAGE_H : 0);
 }
 
 static bool wifiCanCancel(const ConnectivityService& connectivity) {
@@ -509,17 +512,18 @@ void ViewSettings::drawWifi(M5GFX& gfx) {
             gfx.setTextSize(2);
             gfx.setTextColor(TFT_BLACK);
             gfx.setTextDatum(textdatum_t::middle_left);
-            gfx.drawString(message, CONTENT_X + 16, WIFI_ACTION_Y + ROW_H / 2);
+            gfx.drawString(message, CONTENT_X + 16, wifiActionY() + ROW_H / 2);
         }
         return;
     }
 
+    const int actionY = wifiActionY();
     auto drawButton = [&](int x, int w, const char* label, bool enabled) {
-        card(gfx, x, WIFI_ACTION_Y, w, ROW_H);
+        card(gfx, x, actionY, w, ROW_H);
         gfx.setTextColor(enabled ? TFT_BLACK : TFT_DARKGRAY, TFT_WHITE);
         gfx.setTextSize(2);
         gfx.setTextDatum(textdatum_t::middle_center);
-        gfx.drawString(label, x + w / 2, WIFI_ACTION_Y + ROW_H / 2);
+        gfx.drawString(label, x + w / 2, actionY + ROW_H / 2);
     };
     const bool ready = !connectivity.busy();
     const bool connected = connectivity.wifiConnected();
@@ -531,17 +535,19 @@ void ViewSettings::drawWifi(M5GFX& gfx) {
                canCancel || (ready && (connected || connectivity.hasSavedNetwork())));
 
     const auto& networks = connectivity.networks();
-    const size_t pages = (networks.size() + WIFI_NETWORKS_PER_PAGE - 1) / WIFI_NETWORKS_PER_PAGE;
+    const size_t pageSize = wifiNetworksPerPage();
+    const size_t pages = (networks.size() + pageSize - 1) / pageSize;
     if (_wifiPage >= pages) _wifiPage = 0;
-    const size_t first = _wifiPage * WIFI_NETWORKS_PER_PAGE;
-    const size_t count = std::min(WIFI_NETWORKS_PER_PAGE, networks.size() - first);
+    const size_t first = _wifiPage * pageSize;
+    const size_t count = std::min(pageSize, networks.size() - first);
     const int firstY = wifiFirstNetworkY(connectivity);
     const int right = CONTENT_X + CONTENT_W - 1;
     const int bottom = firstY + count * WIFI_NETWORK_H;
-    const int headerCenter = WIFI_PANEL_Y + WIFI_PANEL_HEADER_H / 2;
-    headerBackground(gfx, WIFI_PANEL_Y, WIFI_PANEL_HEADER_H, CONTENT_X, CONTENT_W);
-    gfx.drawRect(CONTENT_X, WIFI_PANEL_Y, CONTENT_W, bottom - WIFI_PANEL_Y, TFT_BLACK);
-    gfx.drawFastHLine(CONTENT_X, WIFI_PANEL_Y + WIFI_PANEL_HEADER_H - 1, CONTENT_W, TFT_BLACK);
+    const int panelY = wifiPanelY();
+    const int headerCenter = panelY + WIFI_PANEL_HEADER_H / 2;
+    headerBackground(gfx, panelY, WIFI_PANEL_HEADER_H, CONTENT_X, CONTENT_W);
+    gfx.drawRect(CONTENT_X, panelY, CONTENT_W, bottom - panelY, TFT_BLACK);
+    gfx.drawFastHLine(CONTENT_X, panelY + WIFI_PANEL_HEADER_H - 1, CONTENT_W, TFT_BLACK);
     gfx.setTextColor(TFT_BLACK);
     gfx.setTextSize(2);
     gfx.setTextDatum(textdatum_t::middle_left);
@@ -554,7 +560,7 @@ void ViewSettings::drawWifi(M5GFX& gfx) {
         for (int x : {WIFI_PREV_X, WIFI_NEXT_X}) {
             const bool previous = x == WIFI_PREV_X;
             const bool available = previous ? _wifiPage > 0 : _wifiPage + 1 < pages;
-            card(gfx, x, WIFI_PANEL_Y + 4, WIFI_PAGE_BUTTON_W, WIFI_PANEL_HEADER_H - 8);
+            card(gfx, x, panelY + 4, WIFI_PAGE_BUTTON_W, WIFI_PANEL_HEADER_H - 8);
             gfx.setTextColor(available ? TFT_BLACK : TFT_DARKGRAY, TFT_WHITE);
             gfx.drawString(previous ? "<" : ">", x + WIFI_PAGE_BUTTON_W / 2, headerCenter);
         }
@@ -619,7 +625,7 @@ void ViewSettings::drawSystem(M5GFX& gfx, int onlyRow) {
             char text[24];
             snprintf(text, sizeof(text), "[%d/%d]", _systemPage + 1, pages);
             gfx.setTextDatum(textdatum_t::middle_right);
-            gfx.drawString(text, CONTENT_X + CONTENT_W, HEADER_Y + HEADER_H / 2);
+            gfx.drawString(text, CONTENT_X + CONTENT_W, viewTop() + VIEW_HEADER_HEIGHT / 2);
         }
     }
     // While not dragging, follow the live values: the quick menu can change brightness/volume with
@@ -651,6 +657,9 @@ void ViewSettings::drawSystem(M5GFX& gfx, int onlyRow) {
     }
     if (r[6].h > 0 && (onlyRow < 0 || onlyRow == 6)) {
         valueRow(gfx, r[6], SYSTEM_ROWS[6].label, powerModeLabel(ms.getPowerBtnAction()));
+    }
+    if (r[7].h > 0 && (onlyRow < 0 || onlyRow == 7)) {
+        toggleRow(gfx, r[7], SYSTEM_ROWS[7].label, ms.showStatusBar());
     }
 }
 
@@ -1261,7 +1270,7 @@ bool ViewSettings::handleRootTouch(const TouchEvent& ev) {
     // different row, and opening the category under the release point would be a misfire.
     if (ev.type != TouchEventType::Click) return false;
     for (int i = 0; i < ROOT_COUNT; ++i) {
-        const int y = CONTENT_TOP + i * (ROOT_ROW_H + ROOT_GAP);
+        const int y = viewBodyTop() + i * (ROOT_ROW_H + ROOT_GAP);
         if (inRect(ev, CONTENT_X, y, CONTENT_W, ROOT_ROW_H)) {
             gotoPage((Page)((int)Page::System + i));
             return true;
@@ -1273,7 +1282,7 @@ bool ViewSettings::handleRootTouch(const TouchEvent& ev) {
 bool ViewSettings::moveWifiPage(int direction) {
     if (_page != Page::Wifi) return false;
     const size_t count = ConnectivityService::getInstance().networks().size();
-    if (direction > 0 && (_wifiPage + 1) * WIFI_NETWORKS_PER_PAGE < count) {
+    if (direction > 0 && (_wifiPage + 1) * wifiNetworksPerPage() < count) {
         ++_wifiPage;
     } else if (direction < 0 && _wifiPage > 0) {
         --_wifiPage;
@@ -1303,7 +1312,7 @@ bool ViewSettings::handleWifiTouch(const TouchEvent& ev) {
         return true;
     }
     if (!connectivity.wifiEnabled()) return false;
-    if (inRect(ev, WIFI_SAVED_X, WIFI_ACTION_Y, WIFI_SAVED_W, ROW_H)) {
+    if (inRect(ev, WIFI_SAVED_X, wifiActionY(), WIFI_SAVED_W, ROW_H)) {
         if (wifiCanCancel(connectivity) || (!connectivity.busy() && connectivity.wifiConnected())) {
             connectivity.disconnect();
         } else if (!connectivity.busy()) {
@@ -1311,29 +1320,30 @@ bool ViewSettings::handleWifiTouch(const TouchEvent& ev) {
         }
         return true;
     }
-    if (inRect(ev, CONTENT_X, WIFI_ACTION_Y, WIFI_ACTION_W, ROW_H)) {
+    if (inRect(ev, CONTENT_X, wifiActionY(), WIFI_ACTION_W, ROW_H)) {
         if (!connectivity.busy()) {
             _wifiPage = 0;
             connectivity.scan();
         }
         return true;
     }
-    if (inRect(ev, WIFI_WPS_X, WIFI_ACTION_Y, WIFI_ACTION_W, ROW_H)) {
+    if (inRect(ev, WIFI_WPS_X, wifiActionY(), WIFI_ACTION_W, ROW_H)) {
         if (!connectivity.busy()) connectivity.startWps();
         return true;
     }
-    if (inRect(ev, WIFI_PREV_X, WIFI_PANEL_Y, WIFI_PAGE_BUTTON_W, WIFI_PANEL_HEADER_H)) {
+    if (inRect(ev, WIFI_PREV_X, wifiPanelY(), WIFI_PAGE_BUTTON_W, WIFI_PANEL_HEADER_H)) {
         return moveWifiPage(-1);
     }
-    if (inRect(ev, WIFI_NEXT_X, WIFI_PANEL_Y, WIFI_PAGE_BUTTON_W, WIFI_PANEL_HEADER_H)) {
+    if (inRect(ev, WIFI_NEXT_X, wifiPanelY(), WIFI_PAGE_BUTTON_W, WIFI_PANEL_HEADER_H)) {
         return moveWifiPage(1);
     }
     if (connectivity.busy()) return false;
 
     const auto& networks = connectivity.networks();
-    const size_t first = _wifiPage * WIFI_NETWORKS_PER_PAGE;
+    const size_t pageSize = wifiNetworksPerPage();
+    const size_t first = _wifiPage * pageSize;
     const int firstY = wifiFirstNetworkY(connectivity);
-    for (size_t i = 0; i < WIFI_NETWORKS_PER_PAGE && first + i < networks.size(); ++i) {
+    for (size_t i = 0; i < pageSize && first + i < networks.size(); ++i) {
         if (!inRect(ev, CONTENT_X, firstY + i * WIFI_NETWORK_H, CONTENT_W, WIFI_NETWORK_H)) continue;
         const auto& network = networks[first + i];
         if (!network.supported || connectivity.isConnectedTo(network)) return true;
@@ -1350,7 +1360,7 @@ bool ViewSettings::handleWifiTouch(const TouchEvent& ev) {
 }
 
 bool ViewSettings::handleBluetoothTouch(const TouchEvent& ev) {
-    if (ev.type != TouchEventType::Click || !inRect(ev, CONTENT_X, CONTENT_TOP, CONTENT_W, ROW_H)) return false;
+    if (ev.type != TouchEventType::Click || !inRect(ev, CONTENT_X, viewBodyTop(), CONTENT_W, ROW_H)) return false;
     auto& connectivity = ConnectivityService::getInstance();
     connectivity.setBluetoothEnabled(!connectivity.bluetoothRequested());
     return true;
@@ -1459,6 +1469,13 @@ bool ViewSettings::handleSystemTouch(const TouchEvent& ev) {
     if (inRow(ev, r[4])) { openSelect(SelectTarget::BuzzerMode); return true; }
     if (inRow(ev, r[5])) { openSelect(SelectTarget::ClockFace); return true; }
     if (inRow(ev, r[6])) { openSelect(SelectTarget::PowerButton); return true; }
+    if (inRow(ev, r[7])) {
+        ms.setShowStatusBar(!ms.showStatusBar());
+        _systemPage = std::min(_systemPage, layoutPagedRows(SYSTEM_ROWS, SYSTEM_N, _systemPage) - 1);
+        markSavePending();
+        UIEngine::getInstance().requestFullRefresh();
+        return true;
+    }
     return false;
 }
 
