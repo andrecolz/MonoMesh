@@ -34,6 +34,8 @@ private:
         Mesh,
         DateTime,
         Storage,
+        Wifi,
+        Bluetooth,
         Count
     };
 
@@ -67,6 +69,8 @@ private:
     // ---- navigation state ----
     Page _page = Page::Root;
     int _systemPage = 0;
+    size_t _wifiPage = 0;
+    uint32_t _connectivityRevision = 0;
     Modal _modal = Modal::None;
 
     // ---- select modal ----
@@ -117,6 +121,8 @@ private:
     void drawMesh(M5GFX& gfx, int onlyRow = -1);
     void drawDateTime(M5GFX& gfx, int onlyRow = -1);
     void drawStorage(M5GFX& gfx, int onlyRow = -1);
+    void drawWifi(M5GFX& gfx);
+    void drawBluetooth(M5GFX& gfx);
     void drawModal(M5GFX& gfx);
     void drawSecondaryModal(M5GFX& gfx);
     bool handleSecondaryTouch(const TouchEvent& ev);
@@ -137,6 +143,9 @@ private:
     bool handleMeshTouch(const TouchEvent& ev);
     bool handleDateTimeTouch(const TouchEvent& ev);
     bool handleStorageTouch(const TouchEvent& ev);
+    bool handleWifiTouch(const TouchEvent& ev);
+    bool handleBluetoothTouch(const TouchEvent& ev);
+    bool moveWifiPage(int direction);
 
     void openSelect(SelectTarget target);
     void applySelect(int option);

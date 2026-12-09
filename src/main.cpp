@@ -1,7 +1,7 @@
 #include <Arduino.h>
 #include <esp_log.h>
 #include <esp_timer.h>
-#include <WiFi.h>
+#include "connectivity_service.h"
 #include "alarm_service.h"
 #include "bsp_papermono.h"
 #include "clock_mode.h"
@@ -46,10 +46,6 @@ void setup() {
     Serial.begin(115200);
     delay(200);
 
-    // Disable WiFi and Bluetooth to minimize ESP32-S3 power consumption
-    WiFi.mode(WIFI_OFF);
-    btStop();
-
     if (Serial) {
         Serial.println("\n\n=================================================");
         Serial.printf("  MonoMesh v%s (Meshtastic Standalone)         \n", MONOMESH_VERSION);
@@ -93,6 +89,8 @@ void setup() {
     if (!MeshService::getInstance().init()) {
         ESP_LOGE(TAG, "Mesh Service Initialization failed!");
     }
+
+    ConnectivityService::getInstance().init();
 
     // 6. Initialize UI Engine and Views
     if (!UIEngine::getInstance().init()) {
@@ -154,7 +152,12 @@ static void handleLowPowerMode() {
     BSP& bsp = BSP::getInstance();
     MeshService& mesh = MeshService::getInstance();
     const BSP::PowerMode mode = bsp.getPowerMode();
-    const bool radioOn = (mode != BSP::PowerMode::Clock);
+    const bool radioOn = mode != BSP::PowerMode::Clock && mesh.isRadioEnabled();
+    auto& connectivity = ConnectivityService::getInstance();
+    if (connectivity.wifiEnabled() || connectivity.bluetoothEnabled()) connectivity.suspend();
+    if (mode == BSP::PowerMode::Clock && mesh.isRadioActive()) mesh.suspendRadio();
+    const bool canSleep = !connectivity.wifiEnabled() && !connectivity.bluetoothEnabled() &&
+                          (mode != BSP::PowerMode::Clock || !mesh.isRadioActive());
     const bool clockOn = (mode != BSP::PowerMode::Standby);
     static uint32_t s_phantomWakes = 0;
 
@@ -253,7 +256,7 @@ static void handleLowPowerMode() {
         ClockMode::getInstance().maybeRefresh(mesh.getClockLandscape(), mesh.getClockFlip180());
         bsp.update();
         checkLowBattery();
-        if (bsp.hasPendingActivity()) {
+        if (bsp.hasPendingActivity() || !canSleep) {
             // A note is playing: stay awake, so the light sleep cannot gate/chop the LEDC output and
             // the note keeps its full duration and volume.
             vTaskDelay(pdMS_TO_TICKS(10));
@@ -335,14 +338,6 @@ static void handleLowPowerMode() {
         ClockMode::getInstance().maybeRefresh(mesh.getClockLandscape(), mesh.getClockFlip180());
     }
 
-    // The park at entry can lose the race against a TX in flight: retry until the chip is really
-    // asleep, otherwise the radio-off mode would keep paying the ~10 mA RX current.
-    if (!radioOn && !mesh.isRadioSuspended() && !mesh.suspendRadio() && mesh.hasPendingRadioWork()) {
-        // A transmission is still using the radio. Keep the CPU awake until
-        // the worker finishes and the radio can be parked safely.
-        return;
-    }
-
     // Battery protection runs here too: the clock alone draws next to nothing, but the listening
     // modes keep receiving and can still drain a nearly empty cell.
     checkLowBattery();
@@ -361,8 +356,8 @@ static void handleLowPowerMode() {
     // The Clock mode sleeps straight to the next minute boundary (radio parked, no FIFO to poll);
     // the listening modes keep the short 100 ms slice, because the SX1262 has a single frame buffer
     // and a longer slice would let a second packet overwrite the first one.
-    uint32_t requestMs = radioOn ? BSP::STANDBY_SLEEP_MS
-                                 : ClockMode::getInstance().msToNextMinute(BSP::CLOCK_SLEEP_MS);
+    uint32_t requestMs = mode == BSP::PowerMode::Clock
+        ? ClockMode::getInstance().msToNextMinute(BSP::CLOCK_SLEEP_MS) : BSP::STANDBY_SLEEP_MS;
     // While the peek light is on, wake often enough to switch it off on time: the clock mode would
     // otherwise sleep up to a minute and the frontlight would stay on far too long.
     if (clockLightOn && requestMs > CLOCK_PEEK_SLICE_MS) requestMs = CLOCK_PEEK_SLICE_MS;
@@ -378,7 +373,9 @@ static void handleLowPowerMode() {
     bool slept = false;
     uint32_t sleptMs = 0;
     esp_sleep_wakeup_cause_t wakeCause = ESP_SLEEP_WAKEUP_UNDEFINED;
-    if (!radioOn) {
+    if (!canSleep) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    } else if (!radioOn) {
         // Radio parked: no mutex dance needed, nothing else touches the SPI bus.
         const uint32_t before = millis();
         wakeCause = bsp.lowPowerLightSleep(requestMs, armButtonWake, armPm1Wake);
@@ -430,6 +427,8 @@ void loop() {
         return;
     }
 
+    ConnectivityService::getInstance().update();
+
     // 0. Update Board Support Package (Buzzer, LEDs, GPS)
     BSP::getInstance().update();
 
@@ -438,9 +437,6 @@ void loop() {
 
     // 2. Poll LoRa Radio and Mesh packets
     MeshService::getInstance().update();
-    // A radio resume that lost the mutex race when leaving the clock mode is retried here: the node
-    // must never stay deaf. No-op when the radio was not suspended.
-    MeshService::getInstance().resumeRadio();
 
     // 2b. Battery protection (warn on the status bar first, shut down at the cutoff)
     checkLowBattery();

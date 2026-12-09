@@ -138,6 +138,7 @@ public:
     // stop the LEDC timer, so without this the beep/LED outlived its configured duration.
     bool hasPendingActivity() const { return _buzzerActive || _ledOffUntil > 0; }
 
+    bool setLoRaPower(bool enabled);
     void setFrontlight(uint8_t brightnessPercent);
     uint8_t getFrontlight() const { return _currentBrightness; }
     void setLed(bool red, uint8_t greenPercent, uint8_t bluePercent);
@@ -247,6 +248,7 @@ private:
     M5PM1 _pm1;
     M5IOE1 _ioe1;
     bool _pm1Ready = false;
+    bool _loraPowerConfigured = false;
     bool _ioe1Ready = false;
     PowerMode _powerMode = PowerMode::None;
     uint32_t _wakeCooldownUntil = 0;

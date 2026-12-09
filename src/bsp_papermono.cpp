@@ -3,6 +3,7 @@
 #include "clock_mode.h"
 #include "epd_driver.h"
 #include "mesh_service.h"
+#include "connectivity_service.h"
 #include "storage_manager.h"
 #include <esp_log.h>
 #include <esp_sleep.h>
@@ -138,9 +139,9 @@ bool BSP::init(uint8_t initialBrightness) {
         bool initFlag = false;
         _pm1.btnGetFlag(&initFlag);
 
-        // Enable LoRa Power via PM1 GPIO 2
-        _pm1.gpioSetFunc(PM1Pins::LORA_EN, M5PM1_GPIO_FUNC_GPIO);
-        _pm1.gpioSet(PM1Pins::LORA_EN, M5PM1_GPIO_MODE_OUTPUT, 1, M5PM1_GPIO_PULL_NONE, M5PM1_GPIO_DRIVE_PUSHPULL);
+        // MeshService controls the LoRa rail after loading its power preference.
+        _loraPowerConfigured = _pm1.gpioSet(PM1Pins::LORA_EN, M5PM1_GPIO_MODE_OUTPUT, 0,
+                                            M5PM1_GPIO_PULL_NONE, M5PM1_GPIO_DRIVE_PUSHPULL) == M5PM1_OK;
     } else {
         ESP_LOGE(TAG, "M5PM1 PMIC init failed!");
     }
@@ -185,6 +186,7 @@ bool BSP::init(uint8_t initialBrightness) {
 
         _ioe1.pinMode(IOEPins::LORA_NRST, OUTPUT);
         _ioe1.setDriveMode(IOEPins::LORA_NRST, M5IOE1_DRIVE_PUSHPULL);
+        _ioe1.digitalWrite(IOEPins::LORA_NRST, LOW);
 
         // Hardware Reset Sequences
         // EPD reset pulse
@@ -197,12 +199,6 @@ bool BSP::init(uint8_t initialBrightness) {
         _ioe1.digitalWrite(IOEPins::TOUCH_RST, LOW);
         delay(10);
         _ioe1.digitalWrite(IOEPins::TOUCH_RST, HIGH);
-        delay(20);
-
-        // LoRa reset pulse
-        _ioe1.digitalWrite(IOEPins::LORA_NRST, LOW);
-        delay(10);
-        _ioe1.digitalWrite(IOEPins::LORA_NRST, HIGH);
         delay(20);
 
         // RGB LED pins
@@ -239,6 +235,18 @@ bool BSP::init(uint8_t initialBrightness) {
         ESP_LOGE(TAG, "PM1 not responding: power button/battery/RTC unavailable");
     }
     return _pm1Ready;
+}
+
+bool BSP::setLoRaPower(bool enabled) {
+    if (!_loraPowerConfigured) return false;
+    if (_ioe1Ready) _ioe1.digitalWrite(IOEPins::LORA_NRST, LOW);
+    if (_pm1.gpioSetOutput(PM1Pins::LORA_EN, enabled ? 1 : 0) != M5PM1_OK) return false;
+    if (enabled) {
+        delay(10);
+        if (_ioe1Ready) _ioe1.digitalWrite(IOEPins::LORA_NRST, HIGH);
+        delay(20);
+    }
+    return true;
 }
 
 void BSP::setFrontlight(uint8_t brightnessPercent) {
@@ -517,10 +525,8 @@ void BSP::shutdownHardware() {
     setFrontlight(0);
     setLed(false, 0, 0);
 
-    // Disable LoRa power rail
-    if (_pm1Ready) {
-        _pm1.gpioSet(PM1Pins::LORA_EN, M5PM1_GPIO_MODE_OUTPUT, 0, M5PM1_GPIO_PULL_NONE, M5PM1_GPIO_DRIVE_PUSHPULL);
-    }
+    ConnectivityService::getInstance().suspend();
+    setLoRaPower(false);
 
     // The FAT must be unmounted before the card loses power. Done unconditionally: M5Unified's
     // Power.begin() may have powered the TF rail through its own IOE1 handle even when our probe
@@ -615,6 +621,7 @@ void BSP::enterLowPower(PowerMode mode) {
              (unsigned)mode, bs.voltageMv, (unsigned)bs.percentage,
              bs.isCharging ? 1 : 0, pm1Flag ? 1 : 0);
 
+    ConnectivityService::getInstance().suspend();
     _powerMode = mode;
     _lowPowerStartMillis = millis();
 

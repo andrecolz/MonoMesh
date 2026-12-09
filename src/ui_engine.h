@@ -15,6 +15,10 @@ namespace MonoMesh {
 // and the settings widgets draw the exact same glyph.
 void drawGearIcon(M5GFX& gfx, int cx, int cy, uint16_t color, uint16_t bg, int radius = 15);
 
+void drawWifiIcon(M5GFX& gfx, int cx, int cy, uint16_t color, int radius = 20,
+                  bool disconnected = false, uint16_t background = TFT_WHITE);
+void drawBluetoothIcon(M5GFX& gfx, int cx, int cy, uint16_t color, int halfHeight = 13);
+
 // One entry of the function drawer (swipe up from the bottom bar). The catalogue is append-only:
 // a new function is a new ViewBase in init() plus one entry here, and it shows up in the drawer
 // without touching the 4 buttons of the nav bar (which only carries the last-used ones).
@@ -45,7 +49,8 @@ public:
     void requestStatusBarRedraw();
 
     // Virtual Keyboard
-    void openKeyboard(const std::string& initialText, std::function<void(const std::string&)> onSend);
+    void openKeyboard(const std::string& initialText, std::function<void(const std::string&)> onSend,
+                      bool password = false);
     void closeKeyboard();
     bool isKeyboardOpen() const { return _keyboardOpen; }
 
@@ -100,6 +105,8 @@ private:
     // Status Bar & Redraw tracking
     uint32_t _lastStatusUpdate = 0;
     bool _lastChargingState = false;
+    uint8_t _lastRadioIcons = 0;
+    bool _needsQuickRedraw = false;
     bool _lastRxActive = false;
     bool _lastTxActive = false;
     bool _needsFullRedraw = true;
@@ -108,6 +115,15 @@ private:
 
     // Quick Menu Overlay State
     bool _quickMenuOpen = false;
+    enum class QuickStep : uint8_t { None, Dimmer, Brighter, Quieter, Louder };
+    QuickStep _quickStep = QuickStep::None;
+    uint32_t _quickRepeatAt = 0;
+    bool _quickStepChanged = false;
+
+    static QuickStep quickStepAt(int x, int y);
+    void updateQuickStep(uint32_t now);
+    void applyQuickStep();
+    void finishQuickStep();
 
     // Function Drawer Overlay State
     bool _funcDrawerOpen = false;
@@ -121,6 +137,9 @@ private:
     // Virtual Keyboard State
     enum class KeyShift : uint8_t { Off, Once, Lock };
     bool _keyboardOpen = false;
+    bool _keyboardPassword = false;
+    bool _keyboardSymbols = false;
+    size_t _keyboardLimit = 0;
     std::string _keyboardBuffer;
     KeyShift _keyShift = KeyShift::Off;
     std::function<void(const std::string&)> _onKeyboardSend;
@@ -145,7 +164,6 @@ private:
     void saveNavHistory() const;
 
     void drawPowerIcon(M5GFX& gfx, int cx, int cy, int radius);
-    void drawStandbyIcon(M5GFX& gfx, int cx, int cy, int radius);
     void drawChargingBolt(M5GFX& gfx, int cx, int cy);
     void drawRadioActivityIcon(M5GFX& gfx, int cx, int cy);
     void drawLedIcon(M5GFX& gfx, int cx, int cy, bool active);
