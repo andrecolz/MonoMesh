@@ -1,3 +1,4 @@
+#include <Preferences.h>
 #include "mesh_service.h"
 #include "bsp_papermono.h"
 #include "epd_driver.h"
@@ -503,37 +504,10 @@ bool MeshService::init() {
                  _localShortName, _localLongName, _frequency, _txPower, (unsigned)_nodeRole, _pkiEnabled ? 1 : 0, (unsigned)_secondaryChannels.size());
     }
 
-    ESP_LOGI(TAG, "Initializing SX1262 LoRa Radio (SPI3)... Local Node: %s (%s)", _localIdStr, _localLongName);
-
-    _spiBus.begin(Pins::LORA_SCLK, Pins::LORA_MISO, Pins::LORA_MOSI, Pins::LORA_NSS);
-    _radioModule = new Module(Pins::LORA_NSS, Pins::LORA_DIO1, RADIOLIB_NC, Pins::LORA_BUSY, _spiBus);
-    _radio = new SX1262(_radioModule);
-
-    // Initial begin with loaded parameters
-    const auto modem = modemParameters(_modemPreset);
-    const RadioBand* initialBand = radioBand(_radioRegion);
-    if (initialBand && _txPower > initialBand->maxPowerDbm) _txPower = initialBand->maxPowerDbm;
-    int state = _radio->begin(_frequency, modem.bandwidthKHz, modem.spreadingFactor, modem.codingRate,
-                              0x2B, _txPower, 16, 3.0, true);
-    if (state != RADIOLIB_ERR_NONE) {
-        ESP_LOGE(TAG, "SX1262 Radio init failed with code: %d", state);
-        return false;
-    }
-
-    _radio->setDio2AsRfSwitch(true);
-    _radio->setCurrentLimit(140.0);
-    _radio->setPacketReceivedAction(onRadioDio1Action);
-
-    state = _radio->startReceive();
-    if (state != RADIOLIB_ERR_NONE) {
-        ESP_LOGE(TAG, "Failed to start SX1262 receive mode: %d", state);
-        return false;
-    }
-
-    _radioReady = true;
-    _airtimeWindowStart = millis();
-    ESP_LOGI(TAG, "SX1262 Radio initialized and listening on %.3f MHz (DIO1=%d, irq=0x%04x)",
-             _frequency, digitalRead(Pins::LORA_DIO1), (unsigned)_radio->getIrqFlags());
+    Preferences radioPrefs;
+    if (radioPrefs.begin("lora", true)) _radioRequested = radioPrefs.getBool("enabled", true);
+    const bool radioOk = _radioRequested ? startRadioHardware() : BSP::getInstance().setLoRaPower(false);
+    if (!radioOk) _radioRequested = false;
 
     // Add local node to NodeDB
     MeshNode self;
@@ -658,8 +632,7 @@ bool MeshService::init() {
     _radioMutex = xSemaphoreCreateMutex();
     _txQueue = xQueueCreate(TX_QUEUE_DEPTH, sizeof(RadioTxFrame));
     _txResults = xQueueCreate(TX_QUEUE_DEPTH, sizeof(RadioTxResult));
-    for (size_t len = 1; len < 256; ++len) _txAirtimeByLength[len] = _radio->getTimeOnAir(len);
-    if (_rxQueue && _radioMutex && _radioReady) {
+    if (_rxQueue && _radioMutex) {
         if (xTaskCreatePinnedToCore(radioTaskEntry, "meshRadio", 4096, this, 4, &_radioTask, 0) == pdPASS) {
             s_radioTaskHandle = _radioTask;
             ESP_LOGI(TAG, "Radio task started on core 0");
@@ -668,7 +641,88 @@ bool MeshService::init() {
         }
     }
 
+    return radioOk;
+}
+
+bool MeshService::startRadioHardware() {
+    auto& bsp = BSP::getInstance();
+    if (!bsp.setLoRaPower(true)) {
+        bsp.setLoRaPower(false);
+        return false;
+    }
+    _spiBus.begin(Pins::LORA_SCLK, Pins::LORA_MISO, Pins::LORA_MOSI, Pins::LORA_NSS);
+    if (!_radioModule) _radioModule = new Module(Pins::LORA_NSS, Pins::LORA_DIO1, RADIOLIB_NC, Pins::LORA_BUSY, _spiBus);
+    if (!_radio) _radio = new SX1262(_radioModule);
+
+    // Initial begin with loaded parameters
+    const auto modem = modemParameters(_modemPreset);
+    const RadioBand* initialBand = radioBand(_radioRegion);
+    if (initialBand && _txPower > initialBand->maxPowerDbm) _txPower = initialBand->maxPowerDbm;
+    int state = _radio->begin(_frequency, modem.bandwidthKHz, modem.spreadingFactor, modem.codingRate,
+                              0x2B, _txPower, 16, 3.0, true);
+    if (state != RADIOLIB_ERR_NONE) {
+        ESP_LOGE(TAG, "SX1262 Radio init failed with code: %d", state);
+        stopRadioHardware();
+        return false;
+    }
+
+    _radio->setDio2AsRfSwitch(true);
+    _radio->setCurrentLimit(140.0);
+    _radio->setPacketReceivedAction(onRadioDio1Action);
+
+    state = _radio->startReceive();
+    if (state != RADIOLIB_ERR_NONE) {
+        ESP_LOGE(TAG, "Failed to start SX1262 receive mode: %d", state);
+        stopRadioHardware();
+        return false;
+    }
+
+    for (size_t len = 1; len < 256; ++len) _txAirtimeByLength[len] = _radio->getTimeOnAir(len);
+    _radioConfigDirty = false;
+    _radioSuspended = false;
+    _radioReady = true;
+    if (_radioTask) xTaskNotifyGive(_radioTask);
+    ESP_LOGI(TAG, "SX1262 Radio initialized and listening on %.3f MHz (DIO1=%d, irq=0x%04x)",
+             _frequency, digitalRead(Pins::LORA_DIO1), (unsigned)_radio->getIrqFlags());
+
     return true;
+}
+
+bool MeshService::stopRadioHardware() {
+    // Once accepted transmissions finish, park the chip and float the bus pins before cutting
+    // the rail. The mutex keeps the RX worker out of the bus throughout this transition.
+    if (isRadioActive()) _radio->sleep();
+    _radioReady = false;
+    _radioSuspended = false;
+    _radio->clearPacketReceivedAction();
+    _spiBus.end();
+    for (int pin : {Pins::LORA_NSS, Pins::LORA_SCLK, Pins::LORA_MOSI, Pins::LORA_MISO,
+                    Pins::LORA_BUSY, Pins::LORA_DIO1}) {
+        pinMode(pin, INPUT);
+    }
+    _rxActive = false;
+    _txActive = false;
+    _pendingRelays.clear();
+    return BSP::getInstance().setLoRaPower(false);
+}
+
+void MeshService::updateRadioPower() {
+    if (_radioRequested == _radioReady || _outstandingTx || !lockRadio(0)) return;
+    const bool success = _radioRequested ? startRadioHardware() : stopRadioHardware();
+    if (!success && !_radioRequested) startRadioHardware();
+    unlockRadio();
+    if (!success) {
+        ESP_LOGE(TAG, "Could not switch LoRa %s", _radioRequested ? "on" : "off");
+        _radioRequested = _radioReady.load();
+        return;
+    }
+    Preferences radioPrefs;
+    if (radioPrefs.begin("lora")) radioPrefs.putBool("enabled", _radioRequested);
+    if (_radioRequested) {
+        // Announce again after a power cycle without resetting the regional airtime budget.
+        _bootNodeInfoSent = false;
+        _bootMillis = millis();
+    }
 }
 
 void MeshService::recordAirtimeTx(uint32_t toaUs) {
@@ -730,7 +784,7 @@ bool MeshService::isRadioFrequencyValid() const {
 }
 
 bool MeshService::canTransmit() const {
-    if (!isRadioFrequencyValid()) return false;
+    if (!isRadioActive() || !_radioRequested || !isRadioFrequencyValid()) return false;
     const uint8_t pct = getEffectiveDutyCyclePct();
     if (pct == 0 || pct >= 100) return true;
     const uint64_t budgetUs = (uint64_t)(3600ULL * 1000000ULL) * pct / 100ULL;
@@ -825,13 +879,10 @@ void MeshService::radioTaskLoop() {
     const TickType_t waitTicks = pdMS_TO_TICKS(50); // also a safety net if an edge is missed
 
     for (;;) {
-        ulTaskNotifyTake(pdTRUE, waitTicks);
-        // The CLOCK power mode parks the radio in sleep: touching the SPI bus here would read
-        // garbage from an unconfigured chip (and waste power on pointless transactions).
-        if (!_radioReady || _radioSuspended || !_radio || !_rxQueue) {
-            vTaskDelay(pdMS_TO_TICKS(100));
-            continue;
-        }
+        // The interrupt wakes the task on RX/TX. Poll only while listening, as a safety net for
+        // missed edges. Power-on and wake from CLOCK both send a notification.
+        ulTaskNotifyTake(pdTRUE, isRadioActive() ? waitTicks : portMAX_DELAY);
+        if (!isRadioActive()) continue;
 
         if (!lockRadio(200)) continue;
         // Re-check under the lock: suspendRadio() may have parked the chip after the check above,
@@ -955,8 +1006,8 @@ bool MeshService::suspendRadio() {
         ESP_LOGW(TAG, "Radio suspend skipped: mutex busy (a TX is in flight)");
         return false;
     }
-    int state = _radio->sleep();
     _radio->clearIrqFlags(RADIOLIB_SX126X_IRQ_ALL);
+    int state = _radio->sleep();
     if (state != RADIOLIB_ERR_NONE) {
         // Do not mark the radio suspended when the chip refused to sleep: the CLOCK mode would then
         // assume ~uA consumption while the chip is still in RX (and the resume path would misfire).
@@ -987,11 +1038,12 @@ void MeshService::resumeRadio() {
     _radio->standby();
     _radio->clearIrqFlags(RADIOLIB_SX126X_IRQ_ALL);
     int state = _radio->startReceive();
-    _radioSuspended = false;
+    _radioSuspended = state != RADIOLIB_ERR_NONE;
     unlockRadio();
     if (state != RADIOLIB_ERR_NONE) {
-        ESP_LOGE(TAG, "SX1262 resume failed (%d): radio deaf until the next rearm", state);
+        ESP_LOGE(TAG, "SX1262 resume failed (%d)", state);
     } else {
+        if (_radioTask) xTaskNotifyGive(_radioTask);
         ESP_LOGI(TAG, "SX1262 resumed continuous RX after CLOCK mode");
     }
 }
@@ -1023,6 +1075,8 @@ void MeshService::queueOpaqueRelay(const uint8_t* payload, size_t len, uint32_t 
 
 void MeshService::update() {
     processTxResults();
+    updateRadioPower();
+    if (_radioRequested && _radioSuspended && !BSP::getInstance().isLowPower()) resumeRadio();
     uint32_t now = millis();
 
     // Keep the node list ordered by most recent activity (local node stays on top)
@@ -1049,7 +1103,7 @@ void MeshService::update() {
 
     // Apply pending tuning before the queues can transmit on the old frequency.
     updateAirtimeMetrics();
-    if (_radioConfigDirty && applyRadioConfig()) {
+    if (_radioConfigDirty && isRadioActive() && applyRadioConfig()) {
         _radioConfigDirty = false;
         ESP_LOGI(TAG, "Pending radio config applied (%.3f MHz, %s)", _frequency,
                  getPresetCanonicalName(_modemPreset));
@@ -2870,7 +2924,7 @@ bool MeshService::sendDataPacket(uint32_t dest, uint32_t portnum, const uint8_t*
 }
 
 bool MeshService::sendBroadcastMessage(const char* text, const char* channelName) {
-    if (!text || strlen(text) == 0) return false;
+    if (!isRadioActive() || !_radioRequested || !text || strlen(text) == 0) return false;
 
     const uint8_t* encKey = getTxChannelKey();
     uint8_t encKeyLen = getTxChannelKeyLen();
@@ -2969,7 +3023,7 @@ bool MeshService::sendBroadcastMessage(const char* text, const char* channelName
 }
 
 bool MeshService::sendDirectMessage(uint32_t toNode, const char* text) {
-    if (!text || strlen(text) == 0) return false;
+    if (!isRadioActive() || !_radioRequested || !text || strlen(text) == 0) return false;
     if (toNode == 0 || toNode == NODENUM_BROADCAST || toNode == _localNodeNum) return false;
 
     // The on-air frame is capped at 255 B: 16 B header + (12 B with PKI) + Data{portnum,payload}.
@@ -4187,7 +4241,7 @@ void MeshService::setTxPower(int8_t powerDbm) {
     const RadioBand* band = radioBand(_radioRegion);
     if (band && powerDbm > band->maxPowerDbm) powerDbm = band->maxPowerDbm;
     _txPower = powerDbm;
-    if (!_radio) return;
+    if (!isRadioEnabled()) return;
     if (!applyRadioConfig()) {
         _radioConfigDirty = true;
         ESP_LOGW(TAG, "Radio busy: TX power %d dBm pending, will retry", (int)_txPower);
@@ -4209,7 +4263,7 @@ void MeshService::setFrequencySlot(uint16_t slot) {
     if (frequency == 0) return;
     _frequencySlot = slot;
     _frequency = frequency;
-    if (!_radio) return;
+    if (!isRadioEnabled()) return;
     if (!applyRadioConfig()) {
         _radioConfigDirty = true;
         ESP_LOGW(TAG, "Frequency slot %u (%.4f MHz) pending, will retry", (unsigned)slot, _frequency);
@@ -4232,7 +4286,7 @@ void MeshService::setModemPreset(ModemPreset preset) {
         _frequency = frequencyForSlot(_radioRegion, preset, _frequencySlot);
     }
     _modemPreset = preset;
-    if (!_radio) return;
+    if (!isRadioEnabled()) return;
     // transmitRaw() holds _radioMutex for the whole airtime of a frame (up to ~2 s at LongFast), so a
     // change during a TX can time out: keep the request pending and let update() retry, otherwise the
     // chip would stay on the old BW/SF/CR while the UI (and the channel hash) show the new preset.
@@ -4250,7 +4304,7 @@ void MeshService::setModemPreset(ModemPreset preset) {
 // Programs frequency, output power and modulation on the chip in one go. All three are retried
 // together: a partial reconfiguration (e.g. new frequency but old preset) would make the node deaf.
 bool MeshService::applyRadioConfig() {
-    if (!_radio || _outstandingTx || !lockRadio(0)) return false;
+    if (!isRadioActive() || !_radioRequested || _outstandingTx || !lockRadio(0)) return false;
     // A corrupted NVS/config.json must not reach the chip unclamped: RadioLib rejects out-of-range
     // values and, without these checks, the node would keep "succeeding" on the old configuration.
     int8_t pwr = _txPower;

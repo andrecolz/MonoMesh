@@ -83,11 +83,11 @@ inline size_t sanitizeDisplayText(const char* src, char* out, size_t cap) {
 // boot and after every 1-bit partial update: a mid-gray fill is pushed to an endpoint by those
 // updates (and can show a different texture on the very first pass), so the bar looked glitched
 // until a manual full refresh.
-inline void headerBackground(M5GFX& gfx, int y, int h) {
-    gfx.fillRect(0, y, 480, h, TFT_WHITE);
+inline void headerBackground(M5GFX& gfx, int y, int h, int x = 0, int w = 480) {
+    gfx.fillRect(x, y, w, h, TFT_WHITE);
     for (int row = 0; row < h; ++row) {
-        for (int x = (4 - (row & 3)) & 3; x < 480; x += 4) {
-            gfx.drawPixel(x, y + row, TFT_BLACK);
+        for (int dx = (4 - (row & 3)) & 3; dx < w; dx += 4) {
+            gfx.drawPixel(x + dx, y + row, TFT_BLACK);
         }
     }
 }

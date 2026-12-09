@@ -4,6 +4,7 @@
 #include "../epd_driver.h"
 #include "../storage_manager.h"
 #include "../ui_engine.h"
+#include "../connectivity_service.h"
 #include <esp_log.h>
 
 static constexpr const char* TAG = "MonoMesh-Settings";
@@ -50,15 +51,35 @@ static constexpr int NUM_NB = 6;
 // ---------------------------------------------------------------- page layouts
 // Single source of truth for both drawing and touch. The row indexes used by the handlers below
 // follow these tables.
-static const RowDef ROOT_ICONS_LABELS[7] = {
-    {RowKind::Value, "SYSTEM"},            // 0
-    {RowKind::Value, "RADIO"},             // 1
-    {RowKind::Value, "CHANNELS"},          // 2
-    {RowKind::Value, "NODE"},              // 3
-    {RowKind::Value, "MESH"},              // 4
-    {RowKind::Value, "DATE & TIME"},       // 5
-    {RowKind::Value, "STORAGE & INFO"}     // 6
+static constexpr const char* ROOT_LABELS[] = {
+    "SYSTEM", "RADIO", "CHANNELS", "NODE", "MESH", "DATE & TIME", "STORAGE & INFO", "WI-FI", "BLUETOOTH"
 };
+static constexpr int ROOT_COUNT = sizeof(ROOT_LABELS) / sizeof(ROOT_LABELS[0]);
+static_assert(CONTENT_TOP + ROOT_COUNT * (ROOT_ROW_H + ROOT_GAP) - ROOT_GAP <= CONTENT_BOTTOM,
+              "Settings categories must fit above the navigation bar");
+
+static constexpr size_t WIFI_NETWORKS_PER_PAGE = 6;
+static constexpr int WIFI_ACTION_Y = CONTENT_TOP + 2 * (ROW_H + GAP);
+static constexpr int WIFI_ACTION_W = 118;
+static constexpr int WIFI_WPS_X = CONTENT_X + WIFI_ACTION_W + GAP;
+static constexpr int WIFI_SAVED_X = WIFI_WPS_X + WIFI_ACTION_W + GAP;
+static constexpr int WIFI_SAVED_W = CONTENT_X + CONTENT_W - WIFI_SAVED_X;
+static constexpr int WIFI_PANEL_Y = WIFI_ACTION_Y + ROW_H + GAP;
+static constexpr int WIFI_PANEL_HEADER_H = 38;
+static constexpr int WIFI_MESSAGE_H = 38;
+static constexpr int WIFI_NETWORK_H = 56;
+static constexpr int WIFI_PAGE_BUTTON_W = 48;
+static constexpr int WIFI_NEXT_X = CONTENT_X + CONTENT_W - WIFI_PAGE_BUTTON_W - GAP;
+static constexpr int WIFI_PREV_X = WIFI_NEXT_X - WIFI_PAGE_BUTTON_W - GAP;
+static_assert(WIFI_PANEL_Y + WIFI_PANEL_HEADER_H + WIFI_MESSAGE_H +
+              WIFI_NETWORKS_PER_PAGE * WIFI_NETWORK_H <= CONTENT_BOTTOM,
+              "Wi-Fi networks must fit above the navigation bar");
+
+static RowRect connectivityRow(int index) {
+    RowRect row;
+    row.y = CONTENT_TOP + index * (ROW_H + GAP);
+    return row;
+}
 
 static const RowDef SYSTEM_ROWS[] = {
     {RowKind::Slider, "Brightness"},     // 0
@@ -237,6 +258,13 @@ void ViewSettings::noteInteraction() {
 }
 
 void ViewSettings::update() {
+    const auto& connectivity = ConnectivityService::getInstance();
+    if ((_page == Page::Wifi || _page == Page::Bluetooth) &&
+        _connectivityRevision != connectivity.revision() && !UIEngine::getInstance().isKeyboardOpen()) {
+        drawPage(M5.Display);
+        flushContentGrayscale();
+    }
+
     // Debounced persistence: sliders and steppers only touch RAM until the user stops.
     if (_savePending && (int32_t)(millis() - _saveAtMs) >= 0) {
         _savePending = false;
@@ -288,7 +316,7 @@ bool ViewSettings::scrollPage(int8_t direction) {
     }
     if (_modal != Modal::None || _dragRow >= 0) return false;
     if (direction == 0) return false;
-    if (moveSystemPage(direction)) return true;
+    if (moveWifiPage(direction) || moveSystemPage(direction)) return true;
     const int last = (int)Page::Count - 1;
     int p = (int)_page;
     if (direction > 0) {
@@ -324,6 +352,7 @@ bool ViewSettings::moveSystemPage(int direction) {
 
 void ViewSettings::gotoPage(Page page, int systemPage) {
     _page = page;
+    if (page == Page::Wifi) _wifiPage = 0;
     _modal = Modal::None;
     _dragRow = -1;
     _arrowHeld = 0;
@@ -395,6 +424,8 @@ void ViewSettings::drawPage(M5GFX& gfx, int onlyRow) {
         case Page::Mesh: drawMesh(gfx, onlyRow); break;
         case Page::DateTime: drawDateTime(gfx, onlyRow); break;
         case Page::Storage: drawStorage(gfx, onlyRow); break;
+        case Page::Wifi: drawWifi(gfx); break;
+        case Page::Bluetooth: drawBluetooth(gfx); break;
         default: break;
     }
 }
@@ -402,22 +433,179 @@ void ViewSettings::drawPage(M5GFX& gfx, int onlyRow) {
 void ViewSettings::drawRoot(M5GFX& gfx, int onlyRow) {
     if (onlyRow < 0) header(gfx, "SETTINGS");
 
-    const RootIcon icons[7] = {RootIcon::System, RootIcon::Radio, RootIcon::Channels, RootIcon::Node,
+    const RootIcon icons[] = {RootIcon::System, RootIcon::Radio, RootIcon::Channels, RootIcon::Node,
                                RootIcon::Mesh, RootIcon::Clock, RootIcon::Storage};
 
-    for (int i = 0; i < 7; ++i) {
+    for (int i = 0; i < ROOT_COUNT; ++i) {
         if (onlyRow >= 0 && onlyRow != i) continue;
         const int y = CONTENT_TOP + i * (ROOT_ROW_H + ROOT_GAP);
         card(gfx, CONTENT_X, y, CONTENT_W, ROOT_ROW_H);
-        rootIcon(gfx, icons[i], CONTENT_X + 38, y + ROOT_ROW_H / 2, TFT_BLACK, TFT_WHITE);
+        const int cy = y + ROOT_ROW_H / 2;
+        if (i == int(Page::Wifi) - 1) {
+            drawWifiIcon(gfx, CONTENT_X + 38, cy, TFT_BLACK);
+        } else if (i == int(Page::Bluetooth) - 1) {
+            drawBluetoothIcon(gfx, CONTENT_X + 38, cy, TFT_BLACK);
+        } else {
+            rootIcon(gfx, icons[i], CONTENT_X + 38, cy, TFT_BLACK, TFT_WHITE);
+        }
 
         // No subtitle any more: the category label alone, uppercase and a touch larger, centred in
         // the shorter card.
         gfx.setTextColor(TFT_BLACK, TFT_WHITE);
         gfx.setTextDatum(textdatum_t::middle_left);
         gfx.setTextSize(2.5f);
-        gfx.drawString(ROOT_ICONS_LABELS[i].label, CONTENT_X + 78, y + ROOT_ROW_H / 2);
+        gfx.drawString(ROOT_LABELS[i], CONTENT_X + 78, y + ROOT_ROW_H / 2);
         chevron(gfx, CONTENT_X + CONTENT_W - 22, y + ROOT_ROW_H / 2);
+    }
+}
+
+static const char* wifiPanelMessage(const ConnectivityService& connectivity) {
+    const auto state = connectivity.wifiState();
+    using State = ConnectivityService::WifiState;
+    switch (state) {
+        case State::Off: return "";
+        case State::Idle: return connectivity.networks().empty() ? "Tap Scan to find networks" : "";
+        case State::Scanning: return "Scanning...";
+        case State::NoNetworks: return "No networks found";
+        case State::ScanFailed: return "Scan failed";
+        case State::Connecting: return "Connecting...";
+        case State::Connected: return "Connected";
+        case State::InvalidPassword: return "Invalid password length or key";
+        case State::ConnectionFailed: return "Connection failed";
+        case State::Wps: return "Press WPS on your router";
+        case State::WpsFailed: return "WPS failed";
+        case State::Unavailable: return "Wi-Fi error";
+    }
+    return "";
+}
+
+static void formatSsid(const char* ssid, char* label, size_t size) {
+    sanitizeDisplayText(ssid, label, size);
+    for (char* c = label; *c; ++c) {
+        if (*c == '\n') *c = ' ';
+    }
+}
+
+static int wifiFirstNetworkY(const ConnectivityService& connectivity) {
+    return WIFI_PANEL_Y + WIFI_PANEL_HEADER_H + (wifiPanelMessage(connectivity)[0] ? WIFI_MESSAGE_H : 0);
+}
+
+static bool wifiCanCancel(const ConnectivityService& connectivity) {
+    using State = ConnectivityService::WifiState;
+    const auto state = connectivity.wifiState();
+    return state == State::Connecting || state == State::Wps;
+}
+
+void ViewSettings::drawWifi(M5GFX& gfx) {
+    const auto& connectivity = ConnectivityService::getInstance();
+    _connectivityRevision = connectivity.revision();
+    header(gfx, "WI-FI");
+    toggleRow(gfx, connectivityRow(0), "Wi-Fi", connectivity.wifiEnabled());
+    toggleRow(gfx, connectivityRow(1), "Auto-reconnect", connectivity.autoReconnect());
+
+    const char* message = wifiPanelMessage(connectivity);
+    if (!connectivity.wifiEnabled()) {
+        if (message[0]) {
+            gfx.setTextSize(2);
+            gfx.setTextColor(TFT_BLACK);
+            gfx.setTextDatum(textdatum_t::middle_left);
+            gfx.drawString(message, CONTENT_X + 16, WIFI_ACTION_Y + ROW_H / 2);
+        }
+        return;
+    }
+
+    auto drawButton = [&](int x, int w, const char* label, bool enabled) {
+        card(gfx, x, WIFI_ACTION_Y, w, ROW_H);
+        gfx.setTextColor(enabled ? TFT_BLACK : TFT_DARKGRAY, TFT_WHITE);
+        gfx.setTextSize(2);
+        gfx.setTextDatum(textdatum_t::middle_center);
+        gfx.drawString(label, x + w / 2, WIFI_ACTION_Y + ROW_H / 2);
+    };
+    const bool ready = !connectivity.busy();
+    const bool connected = connectivity.wifiConnected();
+    const bool canCancel = wifiCanCancel(connectivity);
+    drawButton(CONTENT_X, WIFI_ACTION_W, "SCAN", ready);
+    drawButton(WIFI_WPS_X, WIFI_ACTION_W, "WPS", ready);
+    drawButton(WIFI_SAVED_X, WIFI_SAVED_W,
+               canCancel ? "CANCEL" : connected ? "DISCONNECT" : "SAVED NETWORK",
+               canCancel || (ready && (connected || connectivity.hasSavedNetwork())));
+
+    const auto& networks = connectivity.networks();
+    const size_t pages = (networks.size() + WIFI_NETWORKS_PER_PAGE - 1) / WIFI_NETWORKS_PER_PAGE;
+    if (_wifiPage >= pages) _wifiPage = 0;
+    const size_t first = _wifiPage * WIFI_NETWORKS_PER_PAGE;
+    const size_t count = std::min(WIFI_NETWORKS_PER_PAGE, networks.size() - first);
+    const int firstY = wifiFirstNetworkY(connectivity);
+    const int right = CONTENT_X + CONTENT_W - 1;
+    const int bottom = firstY + count * WIFI_NETWORK_H;
+    const int headerCenter = WIFI_PANEL_Y + WIFI_PANEL_HEADER_H / 2;
+    headerBackground(gfx, WIFI_PANEL_Y, WIFI_PANEL_HEADER_H, CONTENT_X, CONTENT_W);
+    gfx.drawRect(CONTENT_X, WIFI_PANEL_Y, CONTENT_W, bottom - WIFI_PANEL_Y, TFT_BLACK);
+    gfx.drawFastHLine(CONTENT_X, WIFI_PANEL_Y + WIFI_PANEL_HEADER_H - 1, CONTENT_W, TFT_BLACK);
+    gfx.setTextColor(TFT_BLACK);
+    gfx.setTextSize(2);
+    gfx.setTextDatum(textdatum_t::middle_left);
+    char title[24];
+    snprintf(title, sizeof(title), "NETWORKS %u/%u", pages ? (unsigned)(_wifiPage + 1) : 0,
+             (unsigned)pages);
+    gfx.drawString(title, CONTENT_X + 16, headerCenter);
+    if (pages > 1) {
+        gfx.setTextDatum(textdatum_t::middle_center);
+        for (int x : {WIFI_PREV_X, WIFI_NEXT_X}) {
+            const bool previous = x == WIFI_PREV_X;
+            const bool available = previous ? _wifiPage > 0 : _wifiPage + 1 < pages;
+            card(gfx, x, WIFI_PANEL_Y + 4, WIFI_PAGE_BUTTON_W, WIFI_PANEL_HEADER_H - 8);
+            gfx.setTextColor(available ? TFT_BLACK : TFT_DARKGRAY, TFT_WHITE);
+            gfx.drawString(previous ? "<" : ">", x + WIFI_PAGE_BUTTON_W / 2, headerCenter);
+        }
+    }
+
+    if (message[0]) {
+        char connection[58];
+        if (connectivity.wifiState() == ConnectivityService::WifiState::Connected) {
+            char ssid[40];
+            formatSsid(connectivity.connectedSsid(), ssid, sizeof(ssid));
+            snprintf(connection, sizeof(connection), "Connected to %s", ssid);
+            message = connection;
+        }
+        gfx.setTextColor(TFT_BLACK);
+        gfx.setTextDatum(textdatum_t::middle_left);
+        gfx.setTextSize(2);
+        if (gfx.textWidth(message) > CONTENT_W - 32) gfx.setTextSize(1.5f);
+        gfx.drawString(message, CONTENT_X + 16, firstY - WIFI_MESSAGE_H / 2);
+    }
+
+    for (size_t i = 0; i < count; ++i) {
+        const auto& network = networks[first + i];
+        const int rowY = firstY + i * WIFI_NETWORK_H;
+        const int cy = rowY + WIFI_NETWORK_H / 2;
+        const bool current = connectivity.isConnectedTo(network);
+        char ssid[40];
+        formatSsid(network.ssid.c_str(), ssid, sizeof(ssid));
+        char detail[24];
+        snprintf(detail, sizeof(detail), "%s %ld dBm",
+                 network.secured ? "PSK" : "Open", (long)network.rssi);
+
+        if (i > 0 || message[0]) gfx.drawFastHLine(CONTENT_X + 1, rowY, CONTENT_W - 2, TFT_BLACK);
+        gfx.setTextSize(2);
+        gfx.setTextColor(TFT_BLACK, TFT_WHITE);
+        gfx.setTextDatum(textdatum_t::middle_left);
+        if (gfx.textWidth(ssid) > 232) gfx.setTextSize(1);
+        gfx.drawString(ssid, CONTENT_X + 16, cy);
+        gfx.setTextSize(2);
+        gfx.setTextDatum(textdatum_t::middle_right);
+        gfx.drawString(current ? "Connected" : network.supported ? detail : "Unsupported", right - 39, cy);
+        if (ready && network.supported && !current) chevron(gfx, right - 21, cy);
+    }
+}
+
+void ViewSettings::drawBluetooth(M5GFX& gfx) {
+    const auto& connectivity = ConnectivityService::getInstance();
+    _connectivityRevision = connectivity.revision();
+    header(gfx, "BLUETOOTH");
+    toggleRow(gfx, connectivityRow(0), "Bluetooth LE", connectivity.bluetoothEnabled());
+    if (connectivity.bluetoothFailed()) {
+        infoRow(gfx, connectivityRow(1), "Status", "Bluetooth error");
     }
 }
 
@@ -1062,6 +1250,8 @@ bool ViewSettings::handleTouch(const TouchEvent& ev) {
         case Page::Mesh: return handleMeshTouch(ev);
         case Page::DateTime: return handleDateTimeTouch(ev);
         case Page::Storage: return handleStorageTouch(ev);
+        case Page::Wifi: return handleWifiTouch(ev);
+        case Page::Bluetooth: return handleBluetoothTouch(ev);
         default: return false;
     }
 }
@@ -1070,7 +1260,7 @@ bool ViewSettings::handleRootTouch(const TouchEvent& ev) {
     // Click only: an Up is also emitted for slow/long presses whose finger may have drifted into a
     // different row, and opening the category under the release point would be a misfire.
     if (ev.type != TouchEventType::Click) return false;
-    for (int i = 0; i < 7; ++i) {
+    for (int i = 0; i < ROOT_COUNT; ++i) {
         const int y = CONTENT_TOP + i * (ROOT_ROW_H + ROOT_GAP);
         if (inRect(ev, CONTENT_X, y, CONTENT_W, ROOT_ROW_H)) {
             gotoPage((Page)((int)Page::System + i));
@@ -1078,6 +1268,92 @@ bool ViewSettings::handleRootTouch(const TouchEvent& ev) {
         }
     }
     return false;
+}
+
+bool ViewSettings::moveWifiPage(int direction) {
+    if (_page != Page::Wifi) return false;
+    const size_t count = ConnectivityService::getInstance().networks().size();
+    if (direction > 0 && (_wifiPage + 1) * WIFI_NETWORKS_PER_PAGE < count) {
+        ++_wifiPage;
+    } else if (direction < 0 && _wifiPage > 0) {
+        --_wifiPage;
+    } else {
+        return false;
+    }
+    drawPage(M5.Display);
+    flushContentGrayscale();
+    return true;
+}
+
+bool ViewSettings::handleWifiTouch(const TouchEvent& ev) {
+    if (ev.type == TouchEventType::SwipeUp) return moveWifiPage(1);
+    if (ev.type == TouchEventType::SwipeDown) return moveWifiPage(-1);
+    if (ev.type != TouchEventType::Click) return false;
+    auto& connectivity = ConnectivityService::getInstance();
+    auto hit = [&](int index) {
+        const auto row = connectivityRow(index);
+        return inRect(ev, CONTENT_X, row.y, CONTENT_W, row.h);
+    };
+    if (hit(0)) {
+        connectivity.setWifiEnabled(!connectivity.wifiRequested());
+        return true;
+    }
+    if (hit(1)) {
+        connectivity.setAutoReconnect(!connectivity.autoReconnect());
+        return true;
+    }
+    if (!connectivity.wifiEnabled()) return false;
+    if (inRect(ev, WIFI_SAVED_X, WIFI_ACTION_Y, WIFI_SAVED_W, ROW_H)) {
+        if (wifiCanCancel(connectivity) || (!connectivity.busy() && connectivity.wifiConnected())) {
+            connectivity.disconnect();
+        } else if (!connectivity.busy()) {
+            connectivity.connectSaved();
+        }
+        return true;
+    }
+    if (inRect(ev, CONTENT_X, WIFI_ACTION_Y, WIFI_ACTION_W, ROW_H)) {
+        if (!connectivity.busy()) {
+            _wifiPage = 0;
+            connectivity.scan();
+        }
+        return true;
+    }
+    if (inRect(ev, WIFI_WPS_X, WIFI_ACTION_Y, WIFI_ACTION_W, ROW_H)) {
+        if (!connectivity.busy()) connectivity.startWps();
+        return true;
+    }
+    if (inRect(ev, WIFI_PREV_X, WIFI_PANEL_Y, WIFI_PAGE_BUTTON_W, WIFI_PANEL_HEADER_H)) {
+        return moveWifiPage(-1);
+    }
+    if (inRect(ev, WIFI_NEXT_X, WIFI_PANEL_Y, WIFI_PAGE_BUTTON_W, WIFI_PANEL_HEADER_H)) {
+        return moveWifiPage(1);
+    }
+    if (connectivity.busy()) return false;
+
+    const auto& networks = connectivity.networks();
+    const size_t first = _wifiPage * WIFI_NETWORKS_PER_PAGE;
+    const int firstY = wifiFirstNetworkY(connectivity);
+    for (size_t i = 0; i < WIFI_NETWORKS_PER_PAGE && first + i < networks.size(); ++i) {
+        if (!inRect(ev, CONTENT_X, firstY + i * WIFI_NETWORK_H, CONTENT_W, WIFI_NETWORK_H)) continue;
+        const auto& network = networks[first + i];
+        if (!network.supported || connectivity.isConnectedTo(network)) return true;
+        if (network.secured) {
+            UIEngine::getInstance().openKeyboard("", [network](const std::string& password) {
+                ConnectivityService::getInstance().connect(network, password);
+            }, true);
+        } else {
+            connectivity.connect(network, "");
+        }
+        return true;
+    }
+    return false;
+}
+
+bool ViewSettings::handleBluetoothTouch(const TouchEvent& ev) {
+    if (ev.type != TouchEventType::Click || !inRect(ev, CONTENT_X, CONTENT_TOP, CONTENT_W, ROW_H)) return false;
+    auto& connectivity = ConnectivityService::getInstance();
+    connectivity.setBluetoothEnabled(!connectivity.bluetoothRequested());
+    return true;
 }
 
 bool ViewSettings::handleSystemTouch(const TouchEvent& ev) {

@@ -1,3 +1,4 @@
+#include "connectivity_service.h"
 #include "ui_engine.h"
 #include "alarm_service.h"
 #include "bsp_papermono.h"
@@ -27,6 +28,10 @@ static constexpr int32_t KB_BOX_H = 46;
 // Longest text the radio can carry: with PKI a DM frame fits 222 bytes, so a longer buffer would
 // only be truncated (invisibly) at send time. 224 is the hard width of ChatMessage::text anyway.
 static constexpr size_t KB_MAX_CHARS = 222;
+static constexpr int KB_SYMBOLS_X = 380;
+static constexpr const char* KB_PUNCTUATION[] = {
+    "!\"#$%&'()*", "+,-./:;<=>", "?@[\\]^_`{", "|}~    "
+};
 
 // Quick menu geometry shared by the draw and touch paths. The panel hangs from the status bar with
 // zero side margins: while it is open the bar separator row is covered (so bar + menu read as one
@@ -40,21 +45,24 @@ static constexpr int32_t QM_R = 18;                // bottom corner radius
 static constexpr int32_t QM_T = 2;                 // bottom border thickness
 
 // Quick menu button grid: same 14..466 span as the chat/settings cards (452 px wide, exclusive
-// right edge 466), two 74 px buttons + one 284 px box per row, 10 px gaps.
+// right edge 466), three 74 px buttons and one stepper per row, with 10 px gaps.
 static constexpr int32_t QM_COL1_X = 14;
 static constexpr int32_t QM_COL2_X = 98;
-static constexpr int32_t QM_BOX_X = 182;
-static constexpr int32_t QM_BOX_W = 284;
+static constexpr int32_t QM_COL3_X = 182;
+static constexpr int32_t QM_BOX_X = 266;
+static constexpr int32_t QM_BOX_W = 200;
 static constexpr int32_t QM_ROW1_Y = 51;
 static constexpr int32_t QM_ROW2_Y = 131;
 static constexpr int32_t QM_BTN_W = 74;
 static constexpr int32_t QM_BTN_H = 70;
-static constexpr int32_t QM_STEP_W = 58;           // [-] / [+] buttons inside the boxes
+static constexpr int32_t QM_STEP_W = 66;           // [-] / [+] buttons inside the boxes
 static constexpr int32_t QM_STEP_H = 58;
-static constexpr int32_t QM_STEP_X1 = QM_BOX_X + 8;             // [-]
-static constexpr int32_t QM_STEP_X2 = QM_BOX_X + QM_BOX_W - 66; // [+]
+static constexpr int32_t QM_STEP_X1 = QM_BOX_X + 6;             // [-]
+static constexpr int32_t QM_STEP_X2 = QM_BOX_X + QM_BOX_W - QM_STEP_W - 6; // [+]
 static constexpr int32_t QM_STEP_Y1 = QM_ROW1_Y + 6;
 static constexpr int32_t QM_STEP_Y2 = QM_ROW2_Y + 6;
+static constexpr uint32_t QM_REPEAT_DELAY_MS = 380;
+static constexpr uint32_t QM_REPEAT_INTERVAL_MS = 180;
 
 // Function drawer geometry. The panel rises from the bottom and stops exactly where the first box
 // of every list starts (header line at 76 + the same 8 px gap used by the chat cards): the top
@@ -127,9 +135,13 @@ void UIEngine::requestPartialRefresh(int32_t x, int32_t y, int32_t w, int32_t h)
     EPDDriver::getInstance().flushRect(x, y, w, h);
 }
 
-void UIEngine::openKeyboard(const std::string& initialText, std::function<void(const std::string&)> onSend) {
+void UIEngine::openKeyboard(const std::string& initialText, std::function<void(const std::string&)> onSend,
+                            bool password) {
     _keyboardOpen = true;
-    _keyboardBuffer = (initialText.size() > KB_MAX_CHARS) ? initialText.substr(0, KB_MAX_CHARS) : initialText;
+    _keyboardPassword = password;
+    _keyboardSymbols = false;
+    _keyboardLimit = password ? 64 : KB_MAX_CHARS;
+    _keyboardBuffer = initialText.substr(0, _keyboardLimit);
     _keyShift = KeyShift::Off;
     _onKeyboardSend = onSend;
 
@@ -142,6 +154,8 @@ void UIEngine::openKeyboard(const std::string& initialText, std::function<void(c
 void UIEngine::closeKeyboard() {
     if (_keyboardOpen) {
         _keyboardOpen = false;
+        _keyboardBuffer.clear();
+        _onKeyboardSend = {};
         EPDDriver::getInstance().setRefreshMode(RefreshMode::Grayscale);
         _needsFullRedraw = true;
     }
@@ -159,6 +173,7 @@ void UIEngine::openQuickMenu() {
 
 void UIEngine::closeQuickMenu() {
     if (_quickMenuOpen) {
+        finishQuickStep();
         _quickMenuOpen = false;
         EPDDriver::getInstance().setRefreshMode(RefreshMode::Grayscale);
         requestFullRefresh();
@@ -222,6 +237,17 @@ void UIEngine::update() {
         _needsStatusRedraw = true;
     }
 
+    const auto& connectivity = ConnectivityService::getInstance();
+    const uint8_t radioIcons = (mesh.isRadioActive() ? 1 : 0) |
+                               (connectivity.wifiEnabled() ? 2 : 0) |
+                               (connectivity.bluetoothEnabled() ? 4 : 0) |
+                               (connectivity.wifiConnected() ? 8 : 0);
+    if (_lastRadioIcons != radioIcons) {
+        _lastRadioIcons = radioIcons;
+        _needsStatusRedraw = true;
+        _needsQuickRedraw = _quickMenuOpen;
+    }
+
     // Radio activity icon: follow TX/RX in near real time (MeshService clears the flags ~2 s after
     // the last activity, so otherwise the icon would only move at the minute change).
     const bool rxActive = MeshService::getInstance().isRxActive();
@@ -231,6 +257,9 @@ void UIEngine::update() {
         _lastTxActive = txActive;
         _needsStatusRedraw = true;
     }
+
+    if (_quickMenuOpen && !_alarmPopupOpen && !_alarmPopupSwallow) updateQuickStep(now);
+    else finishQuickStep();
 
     // Check touch events
     if (TouchManager::getInstance().hasEvent()) {
@@ -342,6 +371,7 @@ void UIEngine::render() {
         _needsFullRedraw = false;
         _needsStatusRedraw = false;
         _needsNavRedraw = false;
+        _needsQuickRedraw = false;
 
         EPDDriver::getInstance().setRefreshMode(RefreshMode::Grayscale);
         gfx.fillScreen(TFT_WHITE);
@@ -383,10 +413,17 @@ void UIEngine::render() {
         return;
     }
 
-    if (_needsStatusRedraw && !_keyboardOpen && !_quickMenuOpen && !_funcDrawerOpen && !_alarmPopupOpen) {
+    if (_needsQuickRedraw && _quickMenuOpen && !_alarmPopupOpen) {
+        _needsQuickRedraw = false;
+        drawQuickMenu(gfx);
+        EPDDriver::getInstance().flushRect(QM_X, QM_Y, QM_W, QM_H);
+    }
+
+    if (_needsStatusRedraw && !_funcDrawerOpen && !_alarmPopupOpen) {
         _needsStatusRedraw = false;
         drawStatusBar(gfx);
-        EPDDriver::getInstance().flushRect(0, 0, 480, 44);
+        // The quick panel covers the separator at y=43.
+        EPDDriver::getInstance().flushRect(0, 0, 480, _quickMenuOpen ? 43 : 44);
     }
 
     if (_needsNavRedraw && !_keyboardOpen && !_quickMenuOpen && !_funcDrawerOpen && !_alarmPopupOpen) {
@@ -399,7 +436,7 @@ void UIEngine::render() {
 // One arrow of the RX/TX indicator: pointing up (TX) or down (RX). Drawn as a single closed
 // outline (head and shaft are one piece: the barbs close onto the shaft walls, no detached bar and
 // chevron), and filled solid while that direction is active.
-static void drawRadioArrow(M5GFX& gfx, int cx, int cy, bool up, bool active) {
+static void drawRadioArrow(M5GFX& gfx, int cx, int cy, bool up, bool active, uint16_t color) {
     const int barbHalf = 6;   // head: 13 px wide
     const int shaftHalf = 2;  // shaft: 5 px wide
     const int yTop = up ? (cy - 10) : (cy + 10);
@@ -409,27 +446,62 @@ static void drawRadioArrow(M5GFX& gfx, int cx, int cy, bool up, bool active) {
     const int shaftH = ((yBottom > yBarb) ? (yBottom - yBarb) : (yBarb - yBottom)) + 1;
 
     if (active) {
-        gfx.fillRect(cx - shaftHalf, yShaft, 2 * shaftHalf + 1, shaftH, TFT_BLACK);
-        gfx.fillTriangle(cx - barbHalf, yBarb, cx + barbHalf, yBarb, cx, yTop, TFT_BLACK);
-        gfx.fillCircle(cx, yBottom, shaftHalf, TFT_BLACK); // rounded end like the reference glyph
+        gfx.fillRect(cx - shaftHalf, yShaft, 2 * shaftHalf + 1, shaftH, color);
+        gfx.fillTriangle(cx - barbHalf, yBarb, cx + barbHalf, yBarb, cx, yTop, color);
+        gfx.fillCircle(cx, yBottom, shaftHalf, color); // rounded end like the reference glyph
         return;
     }
 
     // Outline: head slopes, barb under-lines that join the shaft walls, then the shaft itself.
-    gfx.drawLine(cx - barbHalf, yBarb, cx, yTop, TFT_BLACK);
-    gfx.drawLine(cx + barbHalf, yBarb, cx, yTop, TFT_BLACK);
-    gfx.drawFastHLine(cx - barbHalf, yBarb, barbHalf - shaftHalf + 1, TFT_BLACK);
-    gfx.drawFastHLine(cx + shaftHalf, yBarb, barbHalf - shaftHalf + 1, TFT_BLACK);
-    gfx.drawFastVLine(cx - shaftHalf, yShaft, shaftH, TFT_BLACK);
-    gfx.drawFastVLine(cx + shaftHalf, yShaft, shaftH, TFT_BLACK);
-    gfx.drawFastHLine(cx - shaftHalf, yBottom, 2 * shaftHalf + 1, TFT_BLACK);
+    gfx.drawLine(cx - barbHalf, yBarb, cx, yTop, color);
+    gfx.drawLine(cx + barbHalf, yBarb, cx, yTop, color);
+    gfx.drawFastHLine(cx - barbHalf, yBarb, barbHalf - shaftHalf + 1, color);
+    gfx.drawFastHLine(cx + shaftHalf, yBarb, barbHalf - shaftHalf + 1, color);
+    gfx.drawFastVLine(cx - shaftHalf, yShaft, shaftH, color);
+    gfx.drawFastVLine(cx + shaftHalf, yShaft, shaftH, color);
+    gfx.drawFastHLine(cx - shaftHalf, yBottom, 2 * shaftHalf + 1, color);
 }
 
 // Radio activity: down arrow (RX) on the left, up arrow (TX) on the right, to the left of the
 // battery and with a gap from the charging bolt (drawn at batX - 14).
 void UIEngine::drawRadioActivityIcon(M5GFX& gfx, int cx, int cy) {
-    drawRadioArrow(gfx, cx - 9, cy, false, MeshService::getInstance().isRxActive());
-    drawRadioArrow(gfx, cx + 9, cy, true, MeshService::getInstance().isTxActive());
+    const auto& mesh = MeshService::getInstance();
+    drawRadioArrow(gfx, cx - 8, cy, false, mesh.isRxActive(), TFT_BLACK);
+    drawRadioArrow(gfx, cx + 8, cy, true, mesh.isTxActive(), TFT_BLACK);
+}
+
+void drawWifiIcon(M5GFX& gfx, int cx, int cy, uint16_t color, int radius, bool disconnected,
+                  uint16_t background) {
+    const int originY = cy + radius / 2 - 1;
+    const int stroke = radius / 7;
+    for (int ring = 1; ring <= 3; ++ring) {
+        const int r = radius * ring / 3;
+        gfx.fillArc(cx, originY, r, r - stroke, 222, 318, color);
+    }
+    gfx.fillCircle(cx, originY + 1, stroke + 1, color);
+    if (disconnected) {
+        const int dx = radius * 2 / 3;
+        const int dy = radius * 3 / 5;
+        // Leave a clear gap around the slash so it does not merge with the three arcs.
+        for (int offset = -stroke - 1; offset <= stroke + 1; ++offset) {
+            gfx.drawLine(cx - dx, cy - dy + offset, cx + dx, cy + dy + offset,
+                         abs(offset) <= stroke / 2 ? color : background);
+        }
+    }
+}
+
+void drawBluetoothIcon(M5GFX& gfx, int cx, int cy, uint16_t color, int halfHeight) {
+    const int halfWidth = halfHeight * 3 / 5;
+    const int mid = halfHeight / 2;
+    const int stroke = halfHeight >= 18 ? 3 : 2;
+    for (int dx = 0; dx < stroke; ++dx) {
+        const int x = cx + dx - stroke / 2;
+        gfx.drawFastVLine(x, cy - halfHeight, 2 * halfHeight + 1, color);
+        gfx.drawLine(x, cy - halfHeight, x + halfWidth, cy - mid, color);
+        gfx.drawLine(x + halfWidth, cy - mid, x - halfWidth, cy + mid, color);
+        gfx.drawLine(x - halfWidth, cy - mid, x + halfWidth, cy + mid, color);
+        gfx.drawLine(x + halfWidth, cy + mid, x, cy + halfHeight, color);
+    }
 }
 
 void UIEngine::drawStatusBar(M5GFX& gfx) {
@@ -449,14 +521,23 @@ void UIEngine::drawStatusBar(M5GFX& gfx) {
     gfx.setTextSize(2.5f);
     gfx.drawString(timeStr, 18, 25);
 
-    // 2. LoRa RX/TX activity icon, next to the battery (replaces the "CH: N%" metric and the LORA box)
-    drawRadioActivityIcon(gfx, 360, 23);
+    const auto& connectivity = ConnectivityService::getInstance();
+    int iconX = 360;
+    if (MeshService::getInstance().isRadioActive()) {
+        drawRadioActivityIcon(gfx, iconX, 23);
+        iconX -= 37;
+    }
+    if (connectivity.wifiEnabled()) {
+        drawWifiIcon(gfx, iconX, 23, TFT_BLACK, 20, !connectivity.wifiConnected());
+        iconX -= 37;
+    }
+    if (connectivity.bluetoothEnabled()) drawBluetoothIcon(gfx, iconX, 23, TFT_BLACK);
 
     // 3. Notification Badge - width follows the text: "[100]" in size 2 is 60 px and used to spill
     // out of the fixed 42 px box.
     uint32_t unread = MeshService::getInstance().getUnreadCount();
     if (unread > 0) {
-        int badgeX = 259;
+        int badgeX = 200;
         char bStr[8];
         if (unread > 99) {
             snprintf(bStr, sizeof(bStr), "[99+]");
@@ -662,7 +743,7 @@ void UIEngine::drawKeyboard(M5GFX& gfx) {
     gfx.setTextSize(2);
     // Scroll the field: show the tail that fits, so typing at the limit keeps the caret visible
     // instead of running off the box (the whole keyboard is refreshed with a partial update).
-    const int maxTextPx = 448;
+    const int maxTextPx = _keyboardPassword ? KB_SYMBOLS_X - 26 : 448;
     const size_t maxChars = 40; // more than can ever fit: keeps the measuring loop bounded
     std::string shown;
     const int firstIdx = (int)((_keyboardBuffer.size() > maxChars) ? (_keyboardBuffer.size() - maxChars) : 0);
@@ -670,7 +751,8 @@ void UIEngine::drawKeyboard(M5GFX& gfx) {
         // Sanitize before measuring so the fitted suffix matches what is actually drawn: the buffer
         // can start from a channel/name read from NVS or config.json (control bytes, broken UTF-8).
         // The shared helper keeps '\n' for the chat bubbles, but this field is single-line.
-        std::string raw = _keyboardBuffer.substr((size_t)i) + "_";
+        std::string raw = (_keyboardPassword ? std::string(_keyboardBuffer.size() - i, '*')
+                                             : _keyboardBuffer.substr((size_t)i)) + "_";
         char candidate[96];
         sanitizeDisplayText(raw.c_str(), candidate, sizeof(candidate));
         for (char* q = candidate; *q != '\0'; ++q) {
@@ -680,8 +762,13 @@ void UIEngine::drawKeyboard(M5GFX& gfx) {
         shown = candidate;
         if (gfx.textWidth(shown.c_str()) > maxTextPx) break;
     }
-    if (shown.empty()) shown = "_";
+    if (shown.empty()) shown = _keyboardPassword ? "Wi-Fi password" : "_";
     gfx.drawString(shown.c_str(), 16, 457);
+    if (_keyboardPassword) {
+        gfx.drawRoundRect(KB_SYMBOLS_X, KB_BOX_Y + 4, 88, KB_BOX_H - 8, 4, TFT_BLACK);
+        gfx.setTextDatum(textdatum_t::middle_center);
+        gfx.drawString(_keyboardSymbols ? "ABC" : "SYM", KB_SYMBOLS_X + 44, 457);
+    }
 
     int kw = 42;
     int kh = 54;
@@ -694,8 +781,9 @@ void UIEngine::drawKeyboard(M5GFX& gfx) {
     // Keycaps follow the shift state (lowercase when off, uppercase when shift/caps is active).
     // The typed character matches what the keycap shows.
     char caseBuf[2] = {0, 0};
-    auto drawLetter = [&](char c, int x, int y) {
-        caseBuf[0] = shifted ? c : (char)tolower((unsigned char)c);
+    auto drawKey = [&](char c, int row, int i, int x, int y) {
+        caseBuf[0] = _keyboardSymbols ? KB_PUNCTUATION[row][i] :
+                     shifted ? c : (char)tolower((unsigned char)c);
         gfx.drawString(caseBuf, x, y);
     };
     for (int i = 0; i < 10; ++i) {
@@ -704,7 +792,8 @@ void UIEngine::drawKeyboard(M5GFX& gfx) {
         gfx.fillRoundRect(kx + 1, 489, kw - 2, kh - 2, 4, TFT_WHITE);
         gfx.setTextColor(TFT_BLACK, TFT_WHITE);
         gfx.setTextDatum(textdatum_t::middle_center);
-        gfx.drawString(shifted ? sym0[i] : row0[i], kx + kw / 2, 488 + kh / 2);
+        if (_keyboardSymbols) drawKey(' ', 0, i, kx + kw / 2, 488 + kh / 2);
+        else gfx.drawString(shifted ? sym0[i] : row0[i], kx + kw / 2, 488 + kh / 2);
     }
 
     // Row 1: Q W E R T Y U I O P (Y: 548..602)
@@ -715,7 +804,7 @@ void UIEngine::drawKeyboard(M5GFX& gfx) {
         gfx.fillRoundRect(kx + 1, 549, kw - 2, kh - 2, 4, TFT_WHITE);
         gfx.setTextColor(TFT_BLACK, TFT_WHITE);
         gfx.setTextDatum(textdatum_t::middle_center);
-        drawLetter(row1[i], kx + kw / 2, 548 + kh / 2);
+        drawKey(row1[i], 1, i, kx + kw / 2, 548 + kh / 2);
     }
 
     // Row 2: A S D F G H J K L (Y: 608..662)
@@ -728,7 +817,7 @@ void UIEngine::drawKeyboard(M5GFX& gfx) {
         gfx.fillRoundRect(kx + 1, 609, kw2 - 2, kh - 2, 4, TFT_WHITE);
         gfx.setTextColor(TFT_BLACK, TFT_WHITE);
         gfx.setTextDatum(textdatum_t::middle_center);
-        drawLetter(row2[i], kx + kw2 / 2, 608 + kh / 2);
+        drawKey(row2[i], 2, i, kx + kw2 / 2, 608 + kh / 2);
     }
 
     // Row 3: Z X C V B N M + [<-] (Y: 668..722)
@@ -741,7 +830,7 @@ void UIEngine::drawKeyboard(M5GFX& gfx) {
         gfx.fillRoundRect(kx + 1, 669, kw3 - 2, kh - 2, 4, TFT_WHITE);
         gfx.setTextColor(TFT_BLACK, TFT_WHITE);
         gfx.setTextDatum(textdatum_t::middle_center);
-        drawLetter(row3[i], kx + kw3 / 2, 668 + kh / 2);
+        drawKey(row3[i], 3, i, kx + kw3 / 2, 668 + kh / 2);
     }
     // Backspace [<-] (W: 110 px)
     int bkX = r3StartX + 7 * (kw3 + kgap);
@@ -787,7 +876,7 @@ void UIEngine::drawKeyboard(M5GFX& gfx) {
     gfx.drawRoundRect(366, 728, 104, r4H, 5, TFT_BLACK);
     gfx.fillRoundRect(367, 729, 102, r4H - 2, 4, TFT_LIGHTGRAY);
     gfx.setTextColor(TFT_BLACK, TFT_LIGHTGRAY);
-    gfx.drawString("SEND", 418, 728 + r4H / 2);
+    gfx.drawString(_keyboardPassword ? "JOIN" : "SEND", 418, 728 + r4H / 2);
 }
 
 bool UIEngine::handleKeyboardTouch(const TouchEvent& ev) {
@@ -807,6 +896,14 @@ bool UIEngine::handleKeyboardTouch(const TouchEvent& ev) {
 
     if (ev.type != TouchEventType::Click) return true; // Consume other touches while keyboard open
     if (ev.y < 430 || ev.y > 800) return true;
+    if (_keyboardPassword && ev.x >= KB_SYMBOLS_X && ev.x < 468 &&
+        ev.y >= KB_BOX_Y && ev.y < KB_BOX_Y + KB_BOX_H) {
+        _keyboardSymbols = !_keyboardSymbols;
+        _keyShift = KeyShift::Off;
+        drawKeyboard(M5.Display);
+        EPDDriver::getInstance().flushRect(0, 430, 480, 370);
+        return true;
+    }
 
     int kw = 42;
     int kh = 54;
@@ -815,8 +912,8 @@ bool UIEngine::handleKeyboardTouch(const TouchEvent& ev) {
 
     // One-shot shift is consumed by the next keypress (letters and symbols alike)
     auto typeChar = [&](char c) {
-        if (_keyboardBuffer.size() >= KB_MAX_CHARS) {
-            ESP_LOGW(TAG, "Keyboard limit reached (%u characters)", (unsigned)KB_MAX_CHARS);
+        if (_keyboardBuffer.size() >= _keyboardLimit) {
+            ESP_LOGW(TAG, "Keyboard limit reached (%u characters)", (unsigned)_keyboardLimit);
             return;
         }
         _keyboardBuffer += c;
@@ -839,7 +936,7 @@ bool UIEngine::handleKeyboardTouch(const TouchEvent& ev) {
         for (int i = 0; i < 10; ++i) {
             int kx = 7 + i * (kw + kgap);
             if (ev.x >= kx && ev.x <= kx + kw) {
-                typeChar(shifted ? s0[i] : r0[i]);
+                typeChar(_keyboardSymbols ? KB_PUNCTUATION[0][i] : shifted ? s0[i] : r0[i]);
                 return true;
             }
         }
@@ -851,7 +948,9 @@ bool UIEngine::handleKeyboardTouch(const TouchEvent& ev) {
         for (int i = 0; i < 10; ++i) {
             int kx = 7 + i * (kw + kgap);
             if (ev.x >= kx && ev.x <= kx + kw) {
-                typeChar(shifted ? r1[i] : (char)tolower((unsigned char)r1[i]));
+                const char key = _keyboardSymbols ? KB_PUNCTUATION[1][i] :
+                                 shifted ? r1[i] : (char)tolower((unsigned char)r1[i]);
+                if (key != ' ') typeChar(key);
                 return true;
             }
         }
@@ -865,7 +964,9 @@ bool UIEngine::handleKeyboardTouch(const TouchEvent& ev) {
         for (int i = 0; i < 9; ++i) {
             int kx = r2StartX + i * (kw2 + kgap);
             if (ev.x >= kx && ev.x <= kx + kw2) {
-                typeChar(shifted ? r2[i] : (char)tolower((unsigned char)r2[i]));
+                const char key = _keyboardSymbols ? KB_PUNCTUATION[2][i] :
+                                 shifted ? r2[i] : (char)tolower((unsigned char)r2[i]);
+                if (key != ' ') typeChar(key);
                 return true;
             }
         }
@@ -879,7 +980,9 @@ bool UIEngine::handleKeyboardTouch(const TouchEvent& ev) {
         for (int i = 0; i < 7; ++i) {
             int kx = r3StartX + i * (kw3 + kgap);
             if (ev.x >= kx && ev.x <= kx + kw3) {
-                typeChar(shifted ? r3[i] : (char)tolower((unsigned char)r3[i]));
+                const char key = _keyboardSymbols ? KB_PUNCTUATION[3][i] :
+                                 shifted ? r3[i] : (char)tolower((unsigned char)r3[i]);
+                if (key != ' ') typeChar(key);
                 return true;
             }
         }
@@ -899,6 +1002,7 @@ bool UIEngine::handleKeyboardTouch(const TouchEvent& ev) {
     if (ev.y >= 728 && ev.y <= 790) {
         // Shift / caps: off -> once -> lock -> off
         if (ev.x >= 10 && ev.x <= 110) {
+            if (_keyboardSymbols) return true;
             switch (_keyShift) {
                 case KeyShift::Off:  _keyShift = KeyShift::Once; break;
                 case KeyShift::Once: _keyShift = KeyShift::Lock; break;
@@ -910,8 +1014,8 @@ bool UIEngine::handleKeyboardTouch(const TouchEvent& ev) {
         }
         // Space
         if (ev.x >= 120 && ev.x <= 356) {
-            if (_keyboardBuffer.size() >= KB_MAX_CHARS) {
-                ESP_LOGW(TAG, "Keyboard limit reached (%u characters)", (unsigned)KB_MAX_CHARS);
+            if (_keyboardBuffer.size() >= _keyboardLimit) {
+                ESP_LOGW(TAG, "Keyboard limit reached (%u characters)", (unsigned)_keyboardLimit);
                 return true;
             }
             _keyboardBuffer += ' ';
@@ -921,11 +1025,10 @@ bool UIEngine::handleKeyboardTouch(const TouchEvent& ev) {
         }
         // Send
         if (ev.x >= 366 && ev.x <= 474) {
-            std::string text = _keyboardBuffer;
+            auto onSend = std::move(_onKeyboardSend);
+            const std::string text = std::move(_keyboardBuffer);
             closeKeyboard();
-            if (_onKeyboardSend) {
-                _onKeyboardSend(text);
-            }
+            if (onSend) onSend(text);
             return true;
         }
     }
@@ -949,18 +1052,6 @@ void UIEngine::drawPowerIcon(M5GFX& gfx, int cx, int cy, int radius) {
     gfx.fillRect(cx - 8, cy - radius - 3, 16, 12, TFT_WHITE);
     // Vertical center stroke
     gfx.fillRect(cx - 3, cy - radius - 4, 6, radius + 2, TFT_BLACK);
-}
-
-void UIEngine::drawStandbyIcon(M5GFX& gfx, int cx, int cy, int radius) {
-    // Crescent moon symbol + small "Z"
-    gfx.fillCircle(cx - 4, cy, radius, TFT_BLACK);
-    gfx.fillCircle(cx + 4, cy - 5, radius - 3, TFT_WHITE);
-
-    // Sleep "Z" letter
-    gfx.setTextColor(TFT_BLACK, TFT_WHITE);
-    gfx.setTextDatum(textdatum_t::middle_center);
-    gfx.setTextSize(2);
-    gfx.drawString("Z", cx + radius - 2, cy - radius / 2);
 }
 
 void UIEngine::drawLedIcon(M5GFX& gfx, int cx, int cy, bool active) {
@@ -1019,6 +1110,69 @@ void UIEngine::drawSpeakerIcon(M5GFX& gfx, int cx, int cy, bool muted) {
     }
 }
 
+static uint16_t drawQuickButton(M5GFX& gfx, int x, int y, bool active) {
+    gfx.drawRoundRect(x, y, QM_BTN_W, QM_BTN_H, 6, TFT_BLACK);
+    gfx.fillRoundRect(x + 1, y + 1, QM_BTN_W - 2, QM_BTN_H - 2, 5,
+                      active ? TFT_BLACK : TFT_WHITE);
+    return active ? TFT_WHITE : TFT_BLACK;
+}
+
+static void drawQuickSun(M5GFX& gfx, int cx, int cy, uint16_t color) {
+    gfx.drawCircle(cx, cy, 7, color);
+    gfx.drawCircle(cx, cy, 6, color);
+    for (int side : {-1, 1}) {
+        gfx.fillRect(cx + (side < 0 ? -16 : 11), cy - 1, 6, 3, color);
+        gfx.fillRect(cx - 1, cy + (side < 0 ? -16 : 11), 3, 6, color);
+        for (int offset : {0, 1}) {
+            gfx.drawLine(cx + side * 8 + offset, cy - 8, cx + side * 11 + offset, cy - 11, color);
+            gfx.drawLine(cx + side * 8 + offset, cy + 8, cx + side * 11 + offset, cy + 11, color);
+        }
+    }
+}
+
+static void drawQuickVolume(M5GFX& gfx, int cx, int cy, uint8_t volume, uint16_t color) {
+    gfx.fillRect(cx - 20, cy - 5, 11, 11, color);
+    gfx.fillTriangle(cx - 15, cy, cx - 6, cy - 12, cx - 6, cy + 12, color);
+    if (volume == 0) {
+        for (int offset : {0, 1}) {
+            gfx.drawLine(cx + 2, cy - 5 + offset, cx + 12, cy + 5 + offset, color);
+            gfx.drawLine(cx + 2, cy + 5 + offset, cx + 12, cy - 5 + offset, color);
+        }
+    }
+    for (int level = 0; level < volume; ++level) {
+        const int height = 8 + 5 * level;
+        gfx.fillRoundRect(cx + 1 + 6 * level, cy + 9 - height, 4, height, 1, color);
+    }
+}
+
+static void drawQuickStepper(M5GFX& gfx, bool brightness, uint8_t value) {
+    const int y = brightness ? QM_ROW1_Y : QM_ROW2_Y;
+    const int cy = y + QM_BTN_H / 2;
+    const int cx = QM_BOX_X + QM_BOX_W / 2;
+    auto drawControls = [&](uint16_t color) {
+        for (int x : {QM_STEP_X1, QM_STEP_X2}) {
+            const int center = x + QM_STEP_W / 2;
+            gfx.drawRoundRect(x, y + 6, QM_STEP_W, QM_STEP_H, 4, color);
+            gfx.fillRect(center - 11, cy - 1, 23, 3, color);
+            if (x == QM_STEP_X2) gfx.fillRect(center - 1, cy - 11, 3, 23, color);
+        }
+        if (brightness) drawQuickSun(gfx, cx, cy, color);
+        else drawQuickVolume(gfx, cx, cy, value, color);
+    };
+
+    gfx.fillRect(QM_BOX_X, y, QM_BOX_W, QM_BTN_H, TFT_WHITE);
+    drawControls(TFT_BLACK);
+    if (brightness && value > 0) {
+        int32_t clipX, clipY, clipW, clipH;
+        gfx.getClipRect(&clipX, &clipY, &clipW, &clipH);
+        gfx.setClipRect(QM_BOX_X, y, QM_BOX_W * value / 100, QM_BTN_H);
+        gfx.fillRoundRect(QM_BOX_X, y, QM_BOX_W, QM_BTN_H, 6, TFT_BLACK);
+        drawControls(TFT_WHITE);
+        gfx.setClipRect(clipX, clipY, clipW, clipH);
+    }
+    gfx.drawRoundRect(QM_BOX_X, y, QM_BOX_W, QM_BTN_H, 6, TFT_BLACK);
+}
+
 void UIEngine::drawQuickMenu(M5GFX& gfx) {
     // Panel hanging from the status bar: full-bleed (zero side margins, no side borders), square top
     // merging into the bar above, bottom closed by a thicker line with rounded corners.
@@ -1034,93 +1188,111 @@ void UIEngine::drawQuickMenu(M5GFX& gfx) {
     gfx.fillRect(QM_X, QM_Y + QM_R + 1, QM_T, QM_H - 2 * QM_R - 2, TFT_WHITE);
     gfx.fillRect(QM_X + QM_W - QM_T, QM_Y + QM_R + 1, QM_T, QM_H - 2 * QM_R - 2, TFT_WHITE);
 
-    // ================= ROW 1: Power, Standby, Brightness =================
-    // 1. Button Spegni (Power Off): X: 14, Y: 51, W: 74, H: 70
-    int b1X = QM_COL1_X, b1Y = QM_ROW1_Y, b1W = QM_BTN_W, b1H = QM_BTN_H;
-    gfx.drawRoundRect(b1X, b1Y, b1W, b1H, 6, TFT_BLACK);
-    gfx.fillRoundRect(b1X + 1, b1Y + 1, b1W - 2, b1H - 2, 5, TFT_WHITE);
-    drawPowerIcon(gfx, b1X + b1W / 2, b1Y + b1H / 2, 20);
+    const auto& mesh = MeshService::getInstance();
+    const auto& connectivity = ConnectivityService::getInstance();
+    const auto& bsp = BSP::getInstance();
+    const int row1Center = QM_ROW1_Y + QM_BTN_H / 2;
+    const int row2Center = QM_ROW2_Y + QM_BTN_H / 2;
+    const int col1Center = QM_COL1_X + QM_BTN_W / 2;
+    const int col2Center = QM_COL2_X + QM_BTN_W / 2;
+    const int col3Center = QM_COL3_X + QM_BTN_W / 2;
 
-    // 2. Button Standby: X: 98, Y: 51, W: 74, H: 70
-    int b2X = QM_COL2_X, b2Y = QM_ROW1_Y, b2W = QM_BTN_W, b2H = QM_BTN_H;
-    gfx.drawRoundRect(b2X, b2Y, b2W, b2H, 6, TFT_BLACK);
-    gfx.fillRoundRect(b2X + 1, b2Y + 1, b2W - 2, b2H - 2, 5, TFT_WHITE);
-    drawStandbyIcon(gfx, b2X + b2W / 2, b2Y + b2H / 2, 20);
+    drawQuickButton(gfx, QM_COL1_X, QM_ROW1_Y, false);
+    drawPowerIcon(gfx, col1Center, row1Center, 20);
+    const auto loraColor = drawQuickButton(gfx, QM_COL2_X, QM_ROW1_Y, mesh.isRadioActive());
+    drawRadioArrow(gfx, col2Center - 8, row1Center, false, true, loraColor);
+    drawRadioArrow(gfx, col2Center + 8, row1Center, true, true, loraColor);
+    const bool wifiOn = connectivity.wifiEnabled();
+    const auto wifiColor = drawQuickButton(gfx, QM_COL3_X, QM_ROW1_Y, wifiOn);
+    drawWifiIcon(gfx, col3Center, row1Center, wifiColor, 30, wifiOn && !connectivity.wifiConnected(),
+                 wifiOn ? TFT_BLACK : TFT_WHITE);
 
-    // 3. Brightness Control Box: X: 182, Y: 51, W: 284, H: 70
-    int brX = QM_BOX_X, brY = QM_ROW1_Y, brW = QM_BOX_W, brH = QM_BTN_H;
-    gfx.drawRoundRect(brX, brY, brW, brH, 6, TFT_BLACK);
-    gfx.fillRoundRect(brX + 1, brY + 1, brW - 2, brH - 2, 5, TFT_WHITE);
+    const bool ledActive = bsp.getLedNotifications();
+    const uint8_t volume = bsp.getBuzzerVolume();
+    drawQuickButton(gfx, QM_COL1_X, QM_ROW2_Y, ledActive);
+    drawLedIcon(gfx, col1Center, row2Center, ledActive);
+    drawQuickButton(gfx, QM_COL2_X, QM_ROW2_Y, volume > 0);
+    drawSpeakerIcon(gfx, col2Center, row2Center, volume == 0);
+    drawBluetoothIcon(gfx, col3Center, row2Center,
+                      drawQuickButton(gfx, QM_COL3_X, QM_ROW2_Y, connectivity.bluetoothEnabled()), 20);
 
-    // [-] button: X: 190, Y: 57, W: 58, H: 58
-    int bmX = QM_STEP_X1, bmY = QM_STEP_Y1, bmW = QM_STEP_W, bmH = QM_STEP_H;
-    gfx.drawRoundRect(bmX, bmY, bmW, bmH, 4, TFT_BLACK);
-    gfx.fillRoundRect(bmX + 1, bmY + 1, bmW - 2, bmH - 2, 3, TFT_WHITE);
-    gfx.setTextColor(TFT_BLACK, TFT_WHITE);
-    gfx.setTextDatum(textdatum_t::middle_center);
-    gfx.setTextSize(3);
-    gfx.drawString("-", bmX + bmW / 2, bmY + bmH / 2);
+    drawQuickStepper(gfx, true, mesh.getFrontlight());
+    drawQuickStepper(gfx, false, volume);
+}
 
-    // [+] button: X: 400, Y: 57, W: 58, H: 58
-    int bpX = QM_STEP_X2, bpY = QM_STEP_Y1, bpW = QM_STEP_W, bpH = QM_STEP_H;
-    gfx.drawRoundRect(bpX, bpY, bpW, bpH, 4, TFT_BLACK);
-    gfx.fillRoundRect(bpX + 1, bpY + 1, bpW - 2, bpH - 2, 3, TFT_WHITE);
-    gfx.setTextSize(3);
-    gfx.drawString("+", bpX + bpW / 2, bpY + bpH / 2);
+UIEngine::QuickStep UIEngine::quickStepAt(int x, int y) {
+    const bool minus = x >= QM_STEP_X1 && x < QM_STEP_X1 + QM_STEP_W;
+    const bool plus = x >= QM_STEP_X2 && x < QM_STEP_X2 + QM_STEP_W;
+    if (!minus && !plus) return QuickStep::None;
+    if (y >= QM_STEP_Y1 && y < QM_STEP_Y1 + QM_STEP_H) return minus ? QuickStep::Dimmer : QuickStep::Brighter;
+    if (y >= QM_STEP_Y2 && y < QM_STEP_Y2 + QM_STEP_H) return minus ? QuickStep::Quieter : QuickStep::Louder;
+    return QuickStep::None;
+}
 
-    // Center brightness %
-    uint8_t curBright = MeshService::getInstance().getFrontlight();
-    char brText[16];
-    snprintf(brText, sizeof(brText), "%u%%", curBright);
-    gfx.setTextSize(3);
-    gfx.drawString(brText, brX + brW / 2, brY + brH / 2);
+void UIEngine::updateQuickStep(uint32_t now) {
+    if (_quickStep == QuickStep::None) return;
+    auto& touch = TouchManager::getInstance();
+    int16_t x, y;
+    touch.getCoordinates(x, y);
+    if (!touch.isPressed() || quickStepAt(x, y) != _quickStep) {
+        finishQuickStep();
+    } else if (static_cast<int32_t>(now - _quickRepeatAt) >= 0) {
+        _quickRepeatAt = now + QM_REPEAT_INTERVAL_MS;
+        applyQuickStep();
+    }
+}
 
-    // ================= ROW 2: LED Toggle, Buzzer Mute, Volume Slider =================
-    // 4. LED Notifications Toggle: X: 14, Y: 131, W: 74, H: 70
-    int ledX = QM_COL1_X, ledY = QM_ROW2_Y, ledW = QM_BTN_W, ledH = QM_BTN_H;
-    bool ledActive = BSP::getInstance().getLedNotifications();
-    gfx.drawRoundRect(ledX, ledY, ledW, ledH, 6, TFT_BLACK);
-    gfx.fillRoundRect(ledX + 1, ledY + 1, ledW - 2, ledH - 2, 5, ledActive ? TFT_BLACK : TFT_WHITE);
-    drawLedIcon(gfx, ledX + ledW / 2, ledY + ledH / 2, ledActive);
+void UIEngine::applyQuickStep() {
+    auto& mesh = MeshService::getInstance();
+    auto& bsp = BSP::getInstance();
+    auto& gfx = M5.Display;
+    auto& epd = EPDDriver::getInstance();
+    if (_quickStep == QuickStep::Dimmer || _quickStep == QuickStep::Brighter) {
+        const int old = mesh.getFrontlight();
+        const int value = _quickStep == QuickStep::Dimmer ? std::max(0, old - 10) : std::min(100, old + 10);
+        if (value == old) return;
+        mesh.setFrontlight(value);
+        bsp.setFrontlight(value);
+        drawQuickStepper(gfx, true, value);
+        epd.flushRect(QM_BOX_X, QM_ROW1_Y, QM_BOX_W, QM_BTN_H);
+    } else {
+        const int old = bsp.getBuzzerVolume();
+        const int value = _quickStep == QuickStep::Quieter ? std::max(0, old - 1) : std::min(3, old + 1);
+        if (value == old) return;
+        bsp.setBuzzerVolume(value);
+        if (value > 0) bsp.beep(BSP::NOTIFY_TONE_HZ, 60);
+        drawQuickStepper(gfx, false, value);
+        if (old == 0 || value == 0) {
+            drawQuickButton(gfx, QM_COL2_X, QM_ROW2_Y, value > 0);
+            drawSpeakerIcon(gfx, QM_COL2_X + QM_BTN_W / 2, QM_ROW2_Y + QM_BTN_H / 2, value == 0);
+            epd.flushRect(QM_COL2_X, QM_ROW2_Y, QM_BTN_W, QM_BTN_H);
+        }
+        epd.flushRect(QM_BOX_X, QM_ROW2_Y, QM_BOX_W, QM_BTN_H);
+    }
+    _quickStepChanged = true;
+}
 
-    // 5. Buzzer Mute Toggle: X: 98, Y: 131, W: 74, H: 70
-    int mutX = QM_COL2_X, mutY = QM_ROW2_Y, mutW = QM_BTN_W, mutH = QM_BTN_H;
-    uint8_t curVol = BSP::getInstance().getBuzzerVolume();
-    bool soundActive = (curVol > 0);
-    gfx.drawRoundRect(mutX, mutY, mutW, mutH, 6, TFT_BLACK);
-    gfx.fillRoundRect(mutX + 1, mutY + 1, mutW - 2, mutH - 2, 5, soundActive ? TFT_BLACK : TFT_WHITE);
-    drawSpeakerIcon(gfx, mutX + mutW / 2, mutY + mutH / 2, !soundActive);
-
-    // 6. Buzzer Volume Box: X: 182, Y: 131, W: 284, H: 70
-    int volX = QM_BOX_X, volY = QM_ROW2_Y, volW = QM_BOX_W, volH = QM_BTN_H;
-    gfx.drawRoundRect(volX, volY, volW, volH, 6, TFT_BLACK);
-    gfx.fillRoundRect(volX + 1, volY + 1, volW - 2, volH - 2, 5, TFT_WHITE);
-
-    // Volume [-] button: X: 190, Y: 137, W: 58, H: 58
-    int vmX = QM_STEP_X1, vmY = QM_STEP_Y2, vmW = QM_STEP_W, vmH = QM_STEP_H;
-    gfx.drawRoundRect(vmX, vmY, vmW, vmH, 4, TFT_BLACK);
-    gfx.fillRoundRect(vmX + 1, vmY + 1, vmW - 2, vmH - 2, 3, TFT_WHITE);
-    gfx.setTextColor(TFT_BLACK, TFT_WHITE);
-    gfx.setTextDatum(textdatum_t::middle_center);
-    gfx.setTextSize(3);
-    gfx.drawString("-", vmX + vmW / 2, vmY + vmH / 2);
-
-    // Volume [+] button: X: 400, Y: 137, W: 58, H: 58
-    int vpX = QM_STEP_X2, vpY = QM_STEP_Y2, vpW = QM_STEP_W, vpH = QM_STEP_H;
-    gfx.drawRoundRect(vpX, vpY, vpW, vpH, 4, TFT_BLACK);
-    gfx.fillRoundRect(vpX + 1, vpY + 1, vpW - 2, vpH - 2, 3, TFT_WHITE);
-    gfx.setTextSize(3);
-    gfx.drawString("+", vpX + vpW / 2, vpY + vpH / 2);
-
-    // Center Volume Level indicator: "current/max" with the same font size as the brightness
-    // percentage above (the old MUT/MIN/MED/MAX captions were dropped).
-    char volText[16];
-    snprintf(volText, sizeof(volText), "%u/3", (unsigned)curVol);
-    gfx.setTextSize(3);
-    gfx.drawString(volText, volX + volW / 2, volY + volH / 2);
+void UIEngine::finishQuickStep() {
+    _quickStep = QuickStep::None;
+    if (_quickStepChanged) {
+        _quickStepChanged = false;
+        MeshService::getInstance().saveConfig(false);
+    }
 }
 
 bool UIEngine::handleQuickMenuTouch(const TouchEvent& ev) {
+    if (ev.type == TouchEventType::Down) {
+        finishQuickStep();
+        _quickStep = quickStepAt(ev.x, ev.y);
+        if (_quickStep != QuickStep::None) {
+            _quickRepeatAt = millis() + QM_REPEAT_DELAY_MS;
+            applyQuickStep();
+        }
+        return true;
+    }
+    // A gesture that began on a stepper is consumed there, even if it ends outside the panel.
+    if (quickStepAt(ev.startX, ev.startY) != QuickStep::None) return true;
+
     // 1. Swipe left-to-right to close quick menu
     if (ev.type == TouchEventType::SwipeRight) {
         closeQuickMenu();
@@ -1157,40 +1329,20 @@ bool UIEngine::handleQuickMenuTouch(const TouchEvent& ev) {
         return true;
     }
 
-    // 5. Standby button (X: 98..172, Y: 51..121)
-    if (ev.x >= QM_COL2_X && ev.x <= QM_COL2_X + QM_BTN_W &&
-        ev.y >= QM_ROW1_Y && ev.y <= QM_ROW1_Y + QM_BTN_H) {
-        _quickMenuOpen = false;
-        MeshService::getInstance().saveConfig();
-        BSP::getInstance().enterLowPower(BSP::PowerMode::Standby);
+    if (ev.x >= QM_COL2_X && ev.x < QM_COL2_X + QM_BTN_W &&
+        ev.y >= QM_ROW1_Y && ev.y < QM_ROW1_Y + QM_BTN_H) {
+        auto& mesh = MeshService::getInstance();
+        mesh.requestRadioEnabled(!mesh.radioRequested());
         return true;
     }
 
-    // 6. Brightness [-] (X: 190..248, Y: 57..115)
-    if (ev.x >= QM_STEP_X1 && ev.x <= QM_STEP_X1 + QM_STEP_W &&
-        ev.y >= QM_STEP_Y1 && ev.y <= QM_STEP_Y1 + QM_STEP_H) {
-        uint8_t cur = MeshService::getInstance().getFrontlight();
-        if (cur >= 10) cur -= 10;
-        else cur = 0;
-        MeshService::getInstance().setFrontlight(cur);
-        BSP::getInstance().setFrontlight(cur);
-        MeshService::getInstance().saveConfig(false);
-        drawQuickMenu(M5.Display);
-        EPDDriver::getInstance().flushRect(QM_X, QM_Y, QM_W, QM_H);
-        return true;
-    }
-
-    // 7. Brightness [+] (X: 400..458, Y: 57..115)
-    if (ev.x >= QM_STEP_X2 && ev.x <= QM_STEP_X2 + QM_STEP_W &&
-        ev.y >= QM_STEP_Y1 && ev.y <= QM_STEP_Y1 + QM_STEP_H) {
-        uint8_t cur = MeshService::getInstance().getFrontlight();
-        if (cur <= 90) cur += 10;
-        else cur = 100;
-        MeshService::getInstance().setFrontlight(cur);
-        BSP::getInstance().setFrontlight(cur);
-        MeshService::getInstance().saveConfig(false);
-        drawQuickMenu(M5.Display);
-        EPDDriver::getInstance().flushRect(QM_X, QM_Y, QM_W, QM_H);
+    if (ev.x >= QM_COL3_X && ev.x < QM_COL3_X + QM_BTN_W) {
+        auto& connectivity = ConnectivityService::getInstance();
+        if (ev.y >= QM_ROW1_Y && ev.y < QM_ROW1_Y + QM_BTN_H) {
+            connectivity.setWifiEnabled(!connectivity.wifiRequested());
+        } else if (ev.y >= QM_ROW2_Y && ev.y < QM_ROW2_Y + QM_BTN_H) {
+            connectivity.setBluetoothEnabled(!connectivity.bluetoothRequested());
+        }
         return true;
     }
 
@@ -1221,38 +1373,6 @@ bool UIEngine::handleQuickMenuTouch(const TouchEvent& ev) {
         MeshService::getInstance().saveConfig(false);
         drawQuickMenu(M5.Display);
         EPDDriver::getInstance().flushRect(QM_X, QM_Y, QM_W, QM_H);
-        return true;
-    }
-
-    // 10. Buzzer Volume [-] (X: 190..248, Y: 137..195)
-    if (ev.x >= QM_STEP_X1 && ev.x <= QM_STEP_X1 + QM_STEP_W &&
-        ev.y >= QM_STEP_Y2 && ev.y <= QM_STEP_Y2 + QM_STEP_H) {
-        uint8_t curVol = BSP::getInstance().getBuzzerVolume();
-        if (curVol > 0) {
-            curVol--;
-            BSP::getInstance().setBuzzerVolume(curVol);
-            if (curVol > 0) {
-                BSP::getInstance().beep(BSP::NOTIFY_TONE_HZ, 60); // same tone as the RX notification
-            }
-            MeshService::getInstance().saveConfig(false);
-            drawQuickMenu(M5.Display);
-            EPDDriver::getInstance().flushRect(QM_X, QM_Y, QM_W, QM_H);
-        }
-        return true;
-    }
-
-    // 11. Buzzer Volume [+] (X: 400..458, Y: 137..195)
-    if (ev.x >= QM_STEP_X2 && ev.x <= QM_STEP_X2 + QM_STEP_W &&
-        ev.y >= QM_STEP_Y2 && ev.y <= QM_STEP_Y2 + QM_STEP_H) {
-        uint8_t curVol = BSP::getInstance().getBuzzerVolume();
-        if (curVol < 3) {
-            curVol++;
-            BSP::getInstance().setBuzzerVolume(curVol);
-            BSP::getInstance().beep(BSP::NOTIFY_TONE_HZ, 60); // same tone as the RX notification
-            MeshService::getInstance().saveConfig(false);
-            drawQuickMenu(M5.Display);
-            EPDDriver::getInstance().flushRect(QM_X, QM_Y, QM_W, QM_H);
-        }
         return true;
     }
 

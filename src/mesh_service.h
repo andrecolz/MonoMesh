@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 
 #include <Arduino.h>
 #include <RadioLib.h>
@@ -239,6 +240,10 @@ public:
     bool suspendRadio();
     void resumeRadio();
     bool isRadioSuspended() const { return _radioSuspended; }
+    bool isRadioEnabled() const { return _radioReady; }
+    bool isRadioActive() const { return _radioReady && !_radioSuspended; }
+    bool radioRequested() const { return _radioRequested; }
+    void requestRadioEnabled(bool enabled) { _radioRequested = enabled; }
 
     // PKI
     bool hasPkiKeys() const { return _hasLocalKeys; }
@@ -419,7 +424,8 @@ private:
     RebroadcastMode _rebroadcastMode = RebroadcastMode::All;
     // True while the SX1262 is parked in sleep by the CLOCK power mode: no radio register may be
     // touched until resumeRadio() (the chip answers 0x00/garbage with its rail still on).
-    bool _radioSuspended = false;
+    std::atomic<bool> _radioSuspended{false};
+    bool _radioRequested = true;
     // Set when a radio reconfiguration could not take _radioMutex (a TX holds it for the whole
     // airtime): update() retries, so the chip cannot stay on a different config than _frequency/etc.
     bool _radioConfigDirty = false;
@@ -612,6 +618,9 @@ private:
                                   float snr);
     void sendTracerouteReply(uint32_t dest, uint32_t requestId, const uint8_t* payload, size_t len,
                              const uint8_t* chanKey, uint8_t chanKeyLen, uint8_t chanHash);
+    bool startRadioHardware();
+    bool stopRadioHardware();
+    void updateRadioPower();
     bool applyRadioConfig();    // (re)programs frequency/power/preset under the mutex; false on timeout
     // wantResponse must stay false for replies: a unicast position reply that asks for a reply in turn
     // makes two MonoMesh nodes answer each other forever (official firmware replies with it cleared).
@@ -649,7 +658,7 @@ private:
     SPIClass _spiBus;
     Module* _radioModule = nullptr;
     SX1262* _radio = nullptr;
-    bool _radioReady = false;
+    std::atomic<bool> _radioReady{false};
 
     void processPacket(uint8_t* payload, size_t len, float snr, float rssi);
     void handleDecryptedData(uint32_t from, uint32_t to, uint32_t id, const uint8_t* data, size_t len,
