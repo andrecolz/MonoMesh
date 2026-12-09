@@ -116,10 +116,13 @@ static void drawErrorIcon(M5GFX& gfx, int x, int y, uint16_t color) {
     gfx.drawString("!", x + 5, y + 5);
 }
 
+// Chat bubbles and the compose box align with the conversation list cards.
+static constexpr int CHAT_SIDE_MARGIN = 14;
+static constexpr int COMPOSE_BOX_W = 480 - 2 * CHAT_SIDE_MARGIN;
+
 // ---------------------------------------------------------------- chat bubble geometry
 // Bubbles are content sized (up to a max width) and aligned left for incoming, right for outgoing,
 // so sender and receiver are obvious at a glance instead of two identical full-width boxes.
-static constexpr int BUBBLE_MARGIN = 14;   // screen margin on both sides (matches every list)
 static constexpr int BUBBLE_MAX_W = 360;   // widest bubble: leaves a clear free side
 static constexpr int BUBBLE_PAD_X = 12;    // text inset inside the bubble
 static constexpr int BUBBLE_HEAD_Y = 7;    // sender / time row, from the bubble top
@@ -579,7 +582,7 @@ void ViewChat::drawChatMessages(M5GFX& gfx) {
             int headW = gfx.textWidth(headLeft) + 12 + gfx.textWidth(timeStr);
             if (msg.isOutgoing) headW += 20; // room for the single/double check or the error icon
             int boxW = std::min(BUBBLE_MAX_W, std::max(contentW, headW) + 2 * BUBBLE_PAD_X);
-            int boxX = msg.isOutgoing ? (480 - BUBBLE_MARGIN - boxW) : BUBBLE_MARGIN;
+            int boxX = msg.isOutgoing ? (480 - CHAT_SIDE_MARGIN - boxW) : CHAT_SIDE_MARGIN;
             int boxY = curY;
 
             // Bubble: outgoing light gray, incoming white, each with a 1 px black border.
@@ -627,12 +630,12 @@ void ViewChat::drawChatMessages(M5GFX& gfx) {
 
     // Compose Bar at Bottom of Workspace (Y: 664..724)
     gfx.drawFastHLine(0, 664, 480, TFT_BLACK);
-    gfx.drawRoundRect(10, 672, 460, 48, 6, TFT_BLACK);
-    gfx.fillRoundRect(12, 674, 456, 44, 4, TFT_LIGHTGRAY);
+    gfx.drawRoundRect(CHAT_SIDE_MARGIN, 672, COMPOSE_BOX_W, 48, 6, TFT_BLACK);
+    gfx.fillRoundRect(CHAT_SIDE_MARGIN + 2, 674, COMPOSE_BOX_W - 4, 44, 4, TFT_LIGHTGRAY);
     gfx.setTextColor(TFT_BLACK, TFT_LIGHTGRAY);
     gfx.setTextDatum(textdatum_t::middle_left);
     gfx.setTextSize(2);
-    gfx.drawString(" > Write message...", 25, 696);
+    gfx.drawString(" > Write message...", CHAT_SIDE_MARGIN + 15, 696);
 }
 
 void ViewChat::draw(M5GFX& gfx) {
@@ -799,8 +802,9 @@ bool ViewChat::handleChatTouch(const TouchEvent& ev) {
         return true;
     }
 
-    // 4. Tap Compose Bar (Y: 660..728)
-    if (ev.y >= 660 && ev.y <= 728) {
+    // 4. Tap Compose Bar (with vertical padding around the box)
+    if (ev.x >= CHAT_SIDE_MARGIN && ev.x < CHAT_SIDE_MARGIN + COMPOSE_BOX_W &&
+        ev.y >= 660 && ev.y <= 728) {
         if (s_mode == ChatMode::ChannelChat) {
             const std::string preset = s_activeChannelPreset;
             UIEngine::getInstance().openKeyboard("", [preset](const std::string& text) {
