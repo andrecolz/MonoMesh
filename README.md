@@ -1,27 +1,56 @@
 # MonoMesh
 
-**Standalone Meshtastic client for the M5Stack Paper Mono** — chat, node list and
-offline maps directly on the e-paper device, with no phone, no Bluetooth and no
-Wi-Fi required.
+**LoRa chat and offline maps on the M5Stack Paper Mono, without pairing a phone.**
+
+MonoMesh is open-source firmware that lets you send messages, browse mesh nodes,
+and view offline maps directly on the e-paper touchscreen. It works with
+Meshtastic nodes and does not require Bluetooth or Wi-Fi.
+
+[Install MonoMesh](#download-and-install) · [Features](#what-it-can-do) · [Offline maps](#offline-maps) · [Photo gallery](docs/images/README.md) · [Discussions](https://github.com/andrecolz/MonoMesh/discussions)
 
 [![CI](https://github.com/andrecolz/MonoMesh/actions/workflows/ci.yml/badge.svg)](https://github.com/andrecolz/MonoMesh/actions/workflows/ci.yml)
 
-Current firmware version: **v1.2**
+<img src="docs/images/monomesh-chat.jpg" alt="M5Stack Paper Mono displaying the MonoMesh chat and touchscreen keyboard" width="360">
 
-## M5Burner
+## Download and install
 
-For a factory installation on Paper Mono, use the merged `MonoMesh-factory-bin`
-artifact from a successful [CI run](https://github.com/andrecolz/MonoMesh/actions/workflows/ci.yml),
-or build the image locally:
+**Current firmware: v1.2** · **Hardware: M5Stack Paper Mono**
+
+### Install with M5Burner
+
+Open the [Paper Mono firmware catalog in M5Burner](https://burner.m5stack.com/device/paper-mono)
+and search for **MonoMesh**. Select the MonoMesh entry for Paper Mono and follow
+M5Burner's installation prompts. Back up your device before flashing.
+
+If you don't see MonoMesh in the catalog or prefer a manual install, use the
+GitHub Actions build below.
+
+### Manual install from GitHub Actions
+
+1. Open the [successful v1.2 build](https://github.com/andrecolz/MonoMesh/actions/runs/47161228091#artifacts). Sign in to GitHub, download `MonoMesh-factory-bin` under **Artifacts**, and unzip it to get `MonoMesh.factory.bin`. If that artifact has expired, see the build instructions below.
+2. Connect your Paper Mono over USB. Install [esptool](https://docs.espressif.com/projects/esptool/en/latest/esp32s3/) and replace `PORT` in the command below with your device's serial port.
+
+> [!WARNING]
+> The factory image replaces the existing firmware and overwrites NVS settings.
+> Back up your device before flashing. To keep settings on an existing MonoMesh
+> installation with the same partition table, flash only the application image at
+> `0x10000`, not the merged factory image.
+
+```bash
+python3 -m pip install esptool
+esptool --chip esp32s3 --port PORT write-flash 0x0 MonoMesh.factory.bin
+```
+
+### Build from source
+
+With PlatformIO installed, run these commands from the repository root:
 
 ```bash
 pio run -e m5paper-mono
-python3 tools/make_factory_bin.py -o dist/MonoMesh-1.2-PaperMono-M5Burner.bin
+python3 tools/make_factory_bin.py -o dist/MonoMesh.factory.bin
 ```
 
-The factory image is written at `0x0` and overwrites the device's NVS settings.
-To preserve settings on an existing MonoMesh installation with the same partition
-table, write only the application image at `0x10000`.
+The merged image is also available from successful [CI builds on `main`](https://github.com/andrecolz/MonoMesh/actions/workflows/ci.yml?query=branch%3Amain+is%3Asuccess).
 
 ## What it can do
 
