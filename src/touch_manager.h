@@ -26,11 +26,13 @@ struct TouchEvent {
     uint32_t durationMs = 0;
 };
 
-// Phone-style edge swipe ("go back"): the gesture must start within this many pixels of the left
-// border, so a normal horizontal drag in the middle of the screen does not navigate away.
+constexpr int TOUCH_WIDTH = 480;
 constexpr int TOUCH_EDGE_PX = 48;
-inline bool isEdgeSwipeRight(const TouchEvent& ev) {
-    return ev.type == TouchEventType::SwipeRight && ev.startX <= TOUCH_EDGE_PX;
+
+// Only inward swipes that start at an edge navigate back.
+inline bool isEdgeBackSwipe(const TouchEvent& ev) {
+    return (ev.type == TouchEventType::SwipeRight && ev.startX <= TOUCH_EDGE_PX) ||
+           (ev.type == TouchEventType::SwipeLeft && ev.startX >= TOUCH_WIDTH - 1 - TOUCH_EDGE_PX);
 }
 
 class TouchManager {

@@ -440,6 +440,8 @@ bool MeshService::init() {
         _clockLandscape = cfg.clockLandscape;
         _mapDarkTheme = cfg.mapDarkTheme;
         _showStatusBar = cfg.showStatusBar;
+        _showNavBar = cfg.showNavBar;
+        _showDrawerHandle = cfg.showDrawerHandle;
         _clockFlip180 = cfg.clockFlip180;
         _nodeRole = static_cast<NodeRole>(cfg.nodeRole);
         _nodeInfoIntervalSec = cfg.nodeInfoIntervalSec > 0 ? cfg.nodeInfoIntervalSec : 10800;
@@ -695,6 +697,7 @@ bool MeshService::stopRadioHardware() {
     if (isRadioActive()) _radio->sleep();
     _radioReady = false;
     _radioSuspended = false;
+    _radioServicedAt.store(0, std::memory_order_relaxed);
     _radio->clearPacketReceivedAction();
     _spiBus.end();
     for (int pin : {Pins::LORA_NSS, Pins::LORA_SCLK, Pins::LORA_MOSI, Pins::LORA_MISO,
@@ -814,31 +817,52 @@ void MeshService::updateAirtimeMetrics() {
 }
 
 void MeshService::processAckQueue() {
-    // Duty cycle exhausted: leave the retries queued (do not burn them and do not lose the ACK
-    // tracking) - they will be sent as soon as the rolling window frees some airtime.
-    if (!canTransmit()) return;
-    uint32_t now = millis();
-    for (auto it = _pendingAcks.begin(); it != _pendingAcks.end(); ) {
-        if (!it->retryQueued && now - it->lastSentMillis >= it->timeoutMs) {
-            if (it->retriesLeft > 0) {
-                if (!it->retryQueued) {
-                    it->retryQueued = transmitRaw(it->rawPacket, it->rawPacketLen, true);
-                }
-                ++it;
-            } else {
-                ESP_LOGW(TAG, "DM packet 0x%08x to !%08x failed after max retries",
-                         (unsigned)it->packetId, (unsigned)it->toNode);
-                for (auto& m : _directMessages) {
-                    if (m.id == it->packetId && m.isOutgoing) {
-                        m.isFailed = true;
+    const uint32_t now = millis();
+    for (size_t i = 0; i < _pendingAcks.size();) {
+        auto& pending = _pendingAcks[i];
+        if ((int32_t)(now - pending.expiresAt) >= 0 || pending.requirePki != _pkiEnabled) {
+            markMessageFailed(pending.packetId, "DM expired or transport changed");
+            continue;
+        }
+        if (!pending.queued && (int32_t)(now - pending.nextAttemptAt) >= 0) {
+            if (pending.attemptsLeft == 0) {
+                markMessageFailed(pending.packetId, "no ACK after TX attempts");
+                continue;
+            }
+
+            // Always evaluate expiry, even with no airtime or while the radio is off.
+            if (!_radioConfigDirty && canTransmit()) {
+                pending.nextAttemptAt = now + 500;
+                if (pending.rawPacketLen != 0) {
+                    pending.queued = transmitRaw(pending.rawPacket, pending.rawPacketLen, true);
+                } else {
+                    const MeshNode* peer = findNode(pending.toNode);
+                    if (pending.requirePki && (!peer || !peer->hasPublicKey)) {
+                        if ((int32_t)(now - pending.nextDiscoveryAt) >= 0) {
+                            requestNodeInfo(pending.toNode, true);
+                            pending.nextDiscoveryAt = now + 15000;
+                        }
+                    } else {
+                        size_t rawLen = sizeof(pending.rawPacket);
+                        bool usedPki = false;
+                        pending.queued = sendDataPacket(pending.toNode, 1,
+                            reinterpret_cast<const uint8_t*>(pending.text), strlen(pending.text),
+                            false, true, pending.requirePki, pending.rawPacket, &rawLen,
+                            nullptr, &usedPki, 0, pending.packetId);
+                        if (!pending.queued && pending.requirePki && !usedPki) {
+                            markMessageFailed(pending.packetId, "PKI key unavailable or invalid");
+                            continue;
+                        }
+                        if (pending.queued) {
+                            pending.rawPacketLen = rawLen;
+                            sodium_memzero(pending.text, sizeof(pending.text));
+                        }
                     }
                 }
-                UIEngine::getInstance().requestFullRefresh();
-                it = _pendingAcks.erase(it);
+                if (pending.queued) --pending.attemptsLeft;
             }
-        } else {
-            ++it;
         }
+        ++i;
     }
 }
 
@@ -913,9 +937,24 @@ void MeshService::radioTaskLoop() {
                 const RadioTxResult result = {header.id, header.from, status, frame.retry};
                 xQueueSend(_txResults, &result, 0);
             }
+            _radioServicedAt.store(millis(), std::memory_order_relaxed);
         }
         unlockRadio();
     }
+}
+
+bool MeshService::radioOperational() {
+    const uint32_t servicedAt = _radioServicedAt.load(std::memory_order_relaxed);
+    if (!isRadioActive() || _radioConfigDirty || !_radioTask || !_radioMutex ||
+        !_rxQueue || !_txQueue || !_txResults || servicedAt == 0 || millis() - servicedAt > 1500 ||
+        !lockRadio(0)) return false;
+
+    // Check an actual SX1262 transaction under the normal SPI lock, without
+    // changing RX, clearing interrupts, or transmitting a test packet.
+    uint8_t flags[2];
+    const int16_t status = _radioModule->SPIreadStream(RADIOLIB_SX126X_CMD_GET_IRQ_STATUS, flags, sizeof(flags));
+    unlockRadio();
+    return status == RADIOLIB_ERR_NONE;
 }
 
 // Shared FIFO drain: only RX_DONE means there is a frame. DIO1 also pulses for TX_DONE, and reading
@@ -1110,9 +1149,9 @@ void MeshService::update() {
                  getPresetCanonicalName(_modemPreset));
         broadcastNodeInfo(false);
     }
+    processAckQueue();
     if (!_radioConfigDirty) {
         processRelayQueue();
-        processAckQueue();
         processDeferredSends();
     }
 
@@ -1789,15 +1828,7 @@ void MeshService::handleDecryptedData(uint32_t from, uint32_t to, uint32_t id, c
         // the newlines the chat bubble wrapper uses as line breaks.
         sanitizeChatText(msg.text, true);
 
-        if (to == NODENUM_BROADCAST) {
-            _broadcastMessages.push_back(msg);
-            if (_broadcastMessages.size() > MAX_MESSAGES) _broadcastMessages.pop_front();
-        } else {
-            _directMessages.push_back(msg);
-            if (_directMessages.size() > MAX_MESSAGES) _directMessages.pop_front();
-        }
-
-        _unreadCount++;
+        appendLiveMessage(to == NODENUM_BROADCAST ? _broadcastMessages : _directMessages, msg);
         SavedMessage sm = {};
         sm.id = msg.id;
         sm.fromNode = msg.fromNode;
@@ -1810,7 +1841,7 @@ void MeshService::handleDecryptedData(uint32_t from, uint32_t to, uint32_t id, c
         strncpy(sm.timeStr, msg.timeStr, sizeof(sm.timeStr) - 1);
         strncpy(sm.channelPreset, msg.channelPreset, sizeof(sm.channelPreset) - 1);
         StorageManager::getInstance().appendChatMessage(sm);
-        ESP_LOGI(TAG, "Chat message received from %s (hops=%u, pki=%u): %s", msg.senderShort, hopsTaken, pkiDecoded ? 1 : 0, msg.text);
+        ESP_LOGI(TAG, "Chat message received (hops=%u, pki=%u)", hopsTaken, pkiDecoded ? 1 : 0);
 
         BSP::getInstance().beep(BSP::NOTIFY_TONE_HZ, 80,
                                 (to == NODENUM_BROADCAST) ? BSP::BuzzerEvent::Message
@@ -2663,30 +2694,6 @@ std::vector<ChatMessage> MeshService::getBroadcastMessagesForPreset(const char* 
     return res;
 }
 
-std::vector<std::string> MeshService::getActiveBroadcastPresets() const {
-    std::vector<std::string> presets;
-    std::string curPreset = getPresetName(_modemPreset);
-    presets.push_back(curPreset);
-    for (const auto& channel : _secondaryChannels) {
-        if (channel.enabled && std::find(presets.begin(), presets.end(), channel.name) == presets.end())
-            presets.emplace_back(channel.name);
-    }
-
-    for (const auto& msg : _broadcastMessages) {
-        if (msg.channelPreset[0] != '\0' && msg.channelPreset != curPreset) {
-            bool exists = false;
-            for (const auto& p : presets) {
-                if (p == msg.channelPreset) {
-                    exists = true;
-                    break;
-                }
-            }
-            if (!exists) presets.push_back(msg.channelPreset);
-        }
-    }
-    return presets;
-}
-
 uint32_t MeshService::getUnreadCountForChannel(const char* preset) const {
     uint32_t cnt = 0;
     for (const auto& msg : _broadcastMessages) {
@@ -2735,12 +2742,6 @@ void MeshService::markDirectMessagesRead(uint32_t nodeNum) {
     _unreadCount = u;
 }
 
-void MeshService::markMessagesRead() {
-    _unreadCount = 0;
-    for (auto& m : _broadcastMessages) m.isRead = true;
-    for (auto& m : _directMessages) m.isRead = true;
-}
-
 bool MeshService::transmitRaw(const uint8_t* buf, size_t len, bool retry) {
     if (!_radioTask || !_txQueue || !_txResults || _radioSuspended || _radioConfigDirty ||
         !canTransmit() || len < sizeof(MeshtasticHeader) || len > 255 ||
@@ -2782,26 +2783,25 @@ void MeshService::processTxResults() {
             ESP_LOGW(TAG, "TX failed for 0x%08x (%d)", (unsigned)result.id, result.status);
         }
         if (result.sender != _localNodeNum) continue;
-        if (result.retry) {
-            for (auto& pending : _pendingAcks) {
-                if (pending.packetId != result.id) continue;
-                pending.retryQueued = false;
-                pending.lastSentMillis = millis();
-                if (result.status == RADIOLIB_ERR_NONE) {
-                    --pending.retriesLeft;
-                    pending.timeoutMs = (uint32_t)(pending.timeoutMs * 1.4f);
+        auto pending = std::find_if(_pendingAcks.begin(), _pendingAcks.end(),
+            [&result](const PendingAck& message) { return message.packetId == result.id && message.queued; });
+        if (pending != _pendingAcks.end()) {
+            pending->queued = false;
+            if (result.status == RADIOLIB_ERR_NONE) {
+                pending->nextAttemptAt = millis() + pending->timeoutMs;
+                pending->timeoutMs = pending->timeoutMs * 14 / 10;
+                for (auto& message : _directMessages) {
+                    if (message.id != result.id || !message.isOutgoing || !message.isSending) continue;
+                    message.isSending = false;
+                    UIEngine::getInstance().requestFullRefresh();
+                    break;
                 }
-                break;
+            } else {
+                // A failed transceiver attempt still consumes one of the four tries.
+                pending->nextAttemptAt = millis() + 1500;
             }
-        } else if (result.status != RADIOLIB_ERR_NONE) {
+        } else if (!result.retry && result.status != RADIOLIB_ERR_NONE) {
             markMessageFailed(result.id, "radio TX failed");
-        } else {
-            for (auto& pending : _pendingAcks) {
-                if (pending.packetId == result.id) {
-                    pending.retryQueued = false;
-                    pending.lastSentMillis = millis();
-                }
-            }
         }
     }
 }
@@ -2810,7 +2810,7 @@ void MeshService::processTxResults() {
 bool MeshService::sendDataPacket(uint32_t dest, uint32_t portnum, const uint8_t* payload, size_t payloadLen,
                                  bool wantResponse, bool wantAck, bool allowPki, uint8_t* rawOut, size_t* rawLenOut,
                                  uint32_t* packetIdOut, bool* usedPkiOut, uint32_t requestId, uint32_t forcedId,
-                                 bool bypassDutyCycle, const uint8_t* forceKey, uint8_t forceKeyLen,
+                                 const uint8_t* forceKey, uint8_t forceKeyLen,
                                  int32_t forceChanHash) {
     if (dest == 0 || dest == _localNodeNum) return false;
     const bool isBroadcast = (dest == NODENUM_BROADCAST);
@@ -2864,6 +2864,13 @@ bool MeshService::sendDataPacket(uint32_t dest, uint32_t portnum, const uint8_t*
         }
     }
 
+    if (usedPkiOut) *usedPkiOut = usePki;
+    // Text submitted in PKI mode must never fall back to a shared channel.
+    if (portnum == 1 && allowPki && !usePki) {
+        sodium_memzero(pkiKey, sizeof(pkiKey));
+        return false;
+    }
+
     uint8_t cipherData[265];
     size_t cipherLen = 0;
     uint8_t chanHash = (forceChanHash >= 0) ? (uint8_t)forceChanHash : getTxChannelHash();
@@ -2883,7 +2890,7 @@ bool MeshService::sendDataPacket(uint32_t dest, uint32_t portnum, const uint8_t*
         uint8_t encKeyLen = forceKey ? forceKeyLen : getTxChannelKeyLen();
         channelCryptN(encKey, encKeyLen, pktId, _localNodeNum, dataBuf, dLen, cipherData);
         cipherLen = dLen;
-        if (!isBroadcast && allowPki && (portnum == 1 || portnum == 67)) {
+        if (!isBroadcast && allowPki && portnum == 67) {
             const MeshNode* peer = findNode(dest);
             if (!peer || !peer->hasPublicKey) {
                 ESP_LOGW(TAG, "No public key for !%08x: sending channel-encrypted (legacy) packet", (unsigned)dest);
@@ -2918,9 +2925,7 @@ bool MeshService::sendDataPacket(uint32_t dest, uint32_t portnum, const uint8_t*
         *rawLenOut = totalLen;
     }
     if (packetIdOut) *packetIdOut = pktId;
-    if (usedPkiOut) *usedPkiOut = usePki;
 
-    (void)bypassDutyCycle;
     return transmitRaw(packet, totalLen);
 }
 
@@ -3005,8 +3010,7 @@ bool MeshService::sendBroadcastMessage(const char* text, const char* channelName
         strncpy(msg.channelPreset, presetName, sizeof(msg.channelPreset) - 1);
         msg.seq = ++_globalMsgSeq;
 
-        _broadcastMessages.push_back(msg);
-        if (_broadcastMessages.size() > MAX_MESSAGES) _broadcastMessages.pop_front();
+        appendLiveMessage(_broadcastMessages, msg);
         SavedMessage sm = {};
         sm.id = msg.id;
         sm.fromNode = msg.fromNode;
@@ -3024,57 +3028,42 @@ bool MeshService::sendBroadcastMessage(const char* text, const char* channelName
 }
 
 bool MeshService::sendDirectMessage(uint32_t toNode, const char* text) {
-    if (!isRadioActive() || !_radioRequested || !text || strlen(text) == 0) return false;
-    if (toNode == 0 || toNode == NODENUM_BROADCAST || toNode == _localNodeNum) return false;
+    if (!_radioTask || !_txQueue || !_txResults || !isRadioActive() || !_radioRequested || !text || !text[0] ||
+        toNode == 0 || toNode == NODENUM_BROADCAST || toNode == _localNodeNum ||
+        _pendingAcks.size() >= MAX_PENDING_ACKS) return false;
 
-    // The on-air frame is capped at 255 B: 16 B header + (12 B with PKI) + Data{portnum,payload}.
-    // With PKI the text must stop at 222 B, without it 223 B is the limit imposed by the message
-    // buffers; the old 233 B ceiling overflowed the frame and dropped the DM without any feedback.
-    const MeshNode* dmPeer = findNode(toNode);
-    const bool pkiExpected = _pkiEnabled && _hasLocalKeys && dmPeer && dmPeer->hasPublicKey &&
-                             dmPeer->isLicensed == 0;
-    const size_t maxText = pkiExpected ? 222u : 223u;
-
-    char dmText[234];
-    size_t textLen = strlen(text);
-    if (textLen > maxText) {
-        ESP_LOGW(TAG, "DM text truncated to %u bytes (%s transport)", (unsigned)maxText,
-                 pkiExpected ? "PKI" : "channel");
-        textLen = maxText;
-    }
-    memcpy(dmText, text, textLen);
-    dmText[textLen] = '\0';
-
-    uint8_t raw[300];
-    size_t rawLen = sizeof(raw);
-    uint32_t pktId = 0;
-    bool usedPki = false;
-
-    if (!sendDataPacket(toNode, 1, (const uint8_t*)dmText, textLen, false, true, true,
-                        raw, &rawLen, &pktId, &usedPki)) {
+    const MeshNode* peer = findNode(toNode);
+    if (_pkiEnabled && (!_hasLocalKeys || (peer && peer->isLicensed))) {
+        ESP_LOGW(TAG, "PKI unavailable for !%08x", (unsigned)toNode);
         return false;
     }
 
-    ESP_LOGI(TAG, "DM to !%08x sent (%s, %u bytes)", (unsigned)toNode, usedPki ? "PKI" : "channel-encrypted",
-             (unsigned)rawLen);
-
-    // Meshtastic >= 2.5 drops channel-encrypted ("legacy") DMs, so when the peer key is still unknown ask
-    // for a NodeInfo and silently re-send as a real PKI DM (with a fresh packet id) once the key arrives.
-    if (!usedPki && _pkiEnabled && _hasLocalKeys) {
-        const MeshNode* peer = findNode(toNode);
-        if (!peer || (!peer->hasPublicKey && !peer->isLicensed)) {
-            requestNodeInfo(toNode);
-            queueDeferredDm(toNode, dmText, pktId, 5000);
-        }
+    const uint32_t now = millis();
+    PendingAck pending;
+    pending.packetId = (uint32_t)esp_random() | 1u;
+    pending.toNode = toNode;
+    pending.requirePki = _pkiEnabled;
+    pending.nextAttemptAt = now;
+    pending.nextDiscoveryAt = now;
+    pending.expiresAt = now + 5 * 60 * 1000UL;
+    if (_modemPreset == ModemPreset::LongSlow) pending.timeoutMs = 25000;
+    else if (_modemPreset == ModemPreset::LongModerate || _modemPreset == ModemPreset::LongFast) {
+        pending.timeoutMs = 12000;
+    } else {
+        pending.timeoutMs = 6000;
     }
+    const size_t maxText = pending.requirePki ? 222u : sizeof(pending.text) - 1;
+    const size_t textLen = strnlen(text, maxText);
+    memcpy(pending.text, text, textLen);
+    _pendingAcks.push_back(pending);
+    const uint32_t pktId = pending.packetId;
+    const char* dmText = pending.text;
 
     ChatMessage msg = {};
     msg.id = pktId;
     msg.fromNode = _localNodeNum;
     msg.toNode = toNode;
     strncpy(msg.senderShort, _localShortName, sizeof(msg.senderShort) - 1);
-    // dmText, not text: the on-air frame was clamped to maxText, so the bubble/history must show what
-    // actually left the radio (the untruncated copy made the chat look like the full DM was sent).
     strncpy(msg.text, dmText, sizeof(msg.text) - 1);
     uint32_t curUnix = BSP::getInstance().getRtcUnix();
     msg.timestamp = (curUnix > 1700000000UL) ? curUnix : millis();
@@ -3082,13 +3071,13 @@ bool MeshService::sendDirectMessage(uint32_t toNode, const char* text) {
     msg.isRead = true;
     msg.isAcked = false;
     msg.isFailed = false;
+    msg.isSending = true;
 
     formatClockLabel(msg.timeStr, sizeof(msg.timeStr));
     strncpy(msg.channelPreset, getPresetName(_modemPreset), sizeof(msg.channelPreset) - 1);
     msg.seq = ++_globalMsgSeq;
 
-    _directMessages.push_back(msg);
-    if (_directMessages.size() > MAX_MESSAGES) _directMessages.pop_front();
+    appendLiveMessage(_directMessages, msg);
     SavedMessage sm = {};
     sm.id = msg.id;
     sm.fromNode = msg.fromNode;
@@ -3102,33 +3091,6 @@ bool MeshService::sendDirectMessage(uint32_t toNode, const char* text) {
     strncpy(sm.channelPreset, msg.channelPreset, sizeof(sm.channelPreset) - 1);
     StorageManager::getInstance().appendChatMessage(sm);
 
-    PendingAck pa;
-    pa.packetId = pktId;
-    pa.toNode = toNode;
-    strncpy(pa.text, dmText, sizeof(pa.text) - 1);
-    pa.retriesLeft = 3;
-    uint32_t baseTimeoutMs = 6000;
-    if (_modemPreset == ModemPreset::LongSlow) baseTimeoutMs = 25000;
-    else if (_modemPreset == ModemPreset::LongModerate || _modemPreset == ModemPreset::LongFast) baseTimeoutMs = 12000;
-    pa.timeoutMs = baseTimeoutMs;
-    pa.lastSentMillis = millis();
-    pa.retryQueued = true;
-    if (rawLen > sizeof(pa.rawPacket)) {
-        // Never copy more than the retry buffer holds: this silently corrupted the heap before
-        ESP_LOGE(TAG, "DM frame too large for retry buffer (%u > %u), not queued for ACK",
-                 (unsigned)rawLen, (unsigned)sizeof(pa.rawPacket));
-        return true; // the packet went out, we just cannot retransmit it
-    }
-    memcpy(pa.rawPacket, raw, rawLen);
-    pa.rawPacketLen = rawLen;
-    // Bounded like every other queue: without a cap, sending DMs back to back grew the retry list
-    // (~0.5 KB each) without limit. The packet already went out; only its retry tracking is skipped.
-    if (_pendingAcks.size() >= MAX_PENDING_ACKS) {
-        ESP_LOGW(TAG, "ACK retry queue full (%u), not tracking DM 0x%08x",
-                 (unsigned)_pendingAcks.size(), (unsigned)pktId);
-        return true;
-    }
-    _pendingAcks.push_back(pa);
     return true;
 }
 
@@ -3239,13 +3201,14 @@ void MeshService::handleNodeInfoRequest(uint32_t from, bool wantResponse, uint32
     ESP_LOGI(TAG, "Peer !%08x asked for our NodeInfo -> queued unicast reply", (unsigned)from);
 }
 
-bool MeshService::requestNodeInfo(uint32_t nodeNum) {
+bool MeshService::requestNodeInfo(uint32_t nodeNum, bool forDirectMessage) {
     if (nodeNum == 0 || nodeNum == NODENUM_BROADCAST || nodeNum == _localNodeNum) return false;
 
     // Official semantics: a unicast NodeInfo of our own with want_response set makes the peer reply
     // with its NodeInfo (which carries the public key we need for PKI direct messages). Empty-payload
     // requests carry no identity and are throttled/dropped the same way, so send the real thing.
-    uint32_t now = millis();
+    const uint32_t now = millis();
+    const uint32_t peerCooldown = forDirectMessage ? 65000 : NODEINFO_REQUEST_COOLDOWN_MS;
     NodeInfoRequest* slot = nullptr;        // entry already tracking this node
     NodeInfoRequest* freeSlot = nullptr;    // never used entry
     NodeInfoRequest* expiredSlot = nullptr; // entry whose 12h window is already over
@@ -3258,7 +3221,7 @@ bool MeshService::requestNodeInfo(uint32_t nodeNum) {
     }
 
     if (slot) {
-        if ((now - slot->lastMillis) < NODEINFO_REQUEST_COOLDOWN_MS) {
+        if ((now - slot->lastMillis) < peerCooldown) {
             ESP_LOGD(TAG, "NodeInfo request to !%08x still in cooldown (%us ago)", (unsigned)nodeNum,
                      (unsigned)((now - slot->lastMillis) / 1000));
             return false;
@@ -3288,7 +3251,7 @@ bool MeshService::requestNodeInfo(uint32_t nodeNum) {
     slot->nodeNum = nodeNum;
     slot->lastMillis = now;
 
-    ESP_LOGI(TAG, "Asking !%08x for its NodeInfo (unicast, want_response) - next attempt in 12h", (unsigned)nodeNum);
+    ESP_LOGI(TAG, "Asking !%08x for its NodeInfo (unicast, want_response)", (unsigned)nodeNum);
     return true;
 }
 
@@ -3475,6 +3438,15 @@ void MeshService::broadcastNeighborInfo() {
     bool usedPki = false;
     if (sendDataPacket(NODENUM_BROADCAST, 71, buf, len, false, false, false, raw, &rawLen, &pktId, &usedPki)) {
         ESP_LOGI(TAG, "NeighborInfo broadcast (%u neighbours, %u bytes)", (unsigned)count, (unsigned)len);
+    }
+}
+
+void MeshService::appendLiveMessage(std::deque<ChatMessage>& history, const ChatMessage& message) {
+    history.push_back(message);
+    if (!message.isRead && !message.isOutgoing) ++_unreadCount;
+    if (history.size() > MAX_MESSAGES) {
+        if (!history.front().isRead && !history.front().isOutgoing) --_unreadCount;
+        history.pop_front();
     }
 }
 
@@ -3687,7 +3659,7 @@ void MeshService::sendTracerouteReply(uint32_t dest, uint32_t requestId, const u
     uint32_t pktId = 0;
     bool usedPki = false;
     if (sendDataPacket(dest, 70, payload, len, false, false, false, raw, &rawLen, &pktId, &usedPki, requestId, 0,
-                       false, chanKey, chanKeyLen, chanHash)) {
+                       chanKey, chanKeyLen, chanHash)) {
         ESP_LOGI(TAG, "Traceroute reply sent to !%08x (request 0x%08x)", (unsigned)dest, (unsigned)requestId);
     }
 }
@@ -3891,39 +3863,6 @@ bool MeshService::queueDeferred(DeferredKind kind, uint32_t dest, uint32_t delay
     return true;
 }
 
-void MeshService::queueDeferredDm(uint32_t dest, const char* text, uint32_t packetId, uint32_t delayMs) {
-    if (dest == 0 || dest == _localNodeNum) return;
-
-    for (auto& item : _deferredSends) {
-        if (item.kind == DeferredKind::DirectMessagePkiRetry && item.dest == dest && item.arg == packetId) {
-            return;
-        }
-    }
-
-    constexpr size_t MAX_DEFERRED_SENDS = 12;
-    if (_deferredSends.size() >= MAX_DEFERRED_SENDS) {
-        ESP_LOGW(TAG, "Deferred sends queue full (%u), dropping DM retry to !%08x",
-                 (unsigned)_deferredSends.size(), (unsigned)dest);
-        return;
-    }
-
-    DeferredSend d;
-    d.kind = DeferredKind::DirectMessagePkiRetry;
-    d.dest = dest;
-    d.atMillis = millis() + delayMs;
-    d.arg = packetId;
-    d.attemptsLeft = 20;   // ~5 minutes of patience: a peer's NodeInfo (with its key) may arrive from
-                           // its own periodic broadcast while we still have the DM queued
-    if (text) {
-        strncpy(d.text, text, sizeof(d.text) - 1);
-        d.text[sizeof(d.text) - 1] = '\0';
-    } else {
-        d.text[0] = '\0';
-    }
-    _deferredSends.push_back(d);
-    ESP_LOGW(TAG, "DM to !%08x queued for PKI retry (peer key not known yet)", (unsigned)dest);
-}
-
 void MeshService::processDeferredSends() {
     if (_deferredSends.empty()) return;
     // Same rationale as the ACK queue: automatic replies and PKI retries wait for budget instead of
@@ -3970,59 +3909,6 @@ void MeshService::processDeferredSends() {
                 sendPositionTo(it->dest, 32, /*wantResponse=*/false, it->arg);
                 didTx = true;
                 break;
-            case DeferredKind::DirectMessagePkiRetry: {
-                const MeshNode* peer = findNode(it->dest);
-                if (peer && peer->hasPublicKey && !peer->isLicensed) {
-                    uint8_t raw[300];
-                    size_t rawLen = sizeof(raw);
-                    uint32_t pid = 0;
-                    bool usedPki = false;
-                    // New packet id, not the original one: the first (channel-encrypted) attempt already
-                    // registered (from,id) in the receiver's dedup table (a >= 2.5 peer also ACKs the
-                    // legacy DM it dropped), so a re-send with the same id is discarded as a duplicate.
-                    if (sendDataPacket(it->dest, 1, (const uint8_t*)it->text, strlen(it->text), false, true, true,
-                                       raw, &rawLen, &pid, &usedPki, 0, 0) && usedPki) {
-                        ESP_LOGI(TAG, "Deferred DM re-sent with PKI to !%08x (new id 0x%08x, was 0x%08x)",
-                                 (unsigned)it->dest, (unsigned)pid, (unsigned)it->arg);
-                        // Follow the id change: the retry queue must retransmit the PKI frame (not the
-                        // legacy one) and the chat entry must match the ACK of the new id.
-                        for (auto& pa : _pendingAcks) {
-                            if (pa.packetId == it->arg && pa.toNode == it->dest) {
-                                pa.packetId = pid;
-                                if (rawLen <= sizeof(pa.rawPacket)) {
-                                    memcpy(pa.rawPacket, raw, rawLen);
-                                    pa.rawPacketLen = rawLen;
-                                }
-                                pa.retriesLeft = 3;
-                                pa.retryQueued = true;
-                                pa.lastSentMillis = millis();
-                                break;
-                            }
-                        }
-                        for (auto& m : _directMessages) {
-                            if (m.id == it->arg && m.toNode == it->dest && m.isOutgoing) {
-                                m.id = pid;
-                                break;
-                            }
-                        }
-                    } else {
-                        ESP_LOGW(TAG, "Deferred PKI re-send to !%08x failed", (unsigned)it->dest);
-                    }
-                    didTx = true;
-                    shouldErase = true;
-                } else if (it->attemptsLeft > 0) {
-                    it->attemptsLeft--;
-                    it->atMillis = millis() + 15000;
-                    // didTx only when the NodeInfo request really went out: a throttled request is
-                    // not a transmission and must not stall the rest of the deferred queue.
-                    didTx = requestNodeInfo(it->dest);
-                    shouldErase = false;
-                } else {
-                    ESP_LOGW(TAG, "Giving up PKI retry for DM to !%08x (no public key)", (unsigned)it->dest);
-                    shouldErase = true;
-                }
-                break;
-            }
             default:
                 shouldErase = true;
                 break;
@@ -4349,7 +4235,7 @@ void MeshService::requestNodePersist() {
     _lastNodeSaveTime = millis() - 300001UL;
 }
 
-void MeshService::saveConfig(bool withNodes) {
+bool MeshService::saveConfig(bool withNodes) {
     SettingsConfig cfg = {};
     // Never persist an empty identity: if the RAM name was lost, fall back to the MAC-derived default
     if (_localLongName[0] == '\0' || _localShortName[0] == '\0') {
@@ -4373,6 +4259,8 @@ void MeshService::saveConfig(bool withNodes) {
     cfg.clockLandscape = _clockLandscape;
     cfg.mapDarkTheme = _mapDarkTheme;
     cfg.showStatusBar = _showStatusBar;
+    cfg.showNavBar = _showNavBar;
+    cfg.showDrawerHandle = _showDrawerHandle;
     cfg.clockFlip180 = _clockFlip180;
     cfg.nodeRole = static_cast<uint8_t>(_nodeRole);
     cfg.nodeInfoIntervalSec = _nodeInfoIntervalSec;
@@ -4387,16 +4275,15 @@ void MeshService::saveConfig(bool withNodes) {
     cfg.nodeIdSalt = _nodeIdSalt;
     cfg.positionIntervalSec = _positionIntervalSec;
     cfg.meshTimeSync = _meshTimeSync;
-    // Keep the learned channel pair across saves: this struct is zeroed here and saveSettings()
-    // persists the lc* keys too, so leaving them empty silently wiped the learned channel on every
-    // settings change (the node silently fell back to its own hash after a reboot).
-    cfg.learnedChanValid = _learnedHashValid;
-    cfg.learnedChanHash = _learnedHash;
-    cfg.learnedChanKeyLen = _learnedHashValid ? _learnedKeyLen : 0;
-    if (_learnedHashValid && _learnedKeyLen > 0) {
+    // Keep a confirmed pair from legacy installations in the snapshot. The
+    // learned-channel record is otherwise committed when the pair is confirmed.
+    cfg.learnedChanValid = _learnedHashValid && _learnedCount >= 2;
+    if (cfg.learnedChanValid) {
+        cfg.learnedChanHash = _learnedHash;
+        cfg.learnedChanKeyLen = _learnedKeyLen;
         memcpy(cfg.learnedChanKey, _learnedKey, _learnedKeyLen);
+        cfg.learnedChanHits = 2;
     }
-    cfg.learnedChanHits = (_learnedCount > 0xFFFFu) ? 0xFFFFu : (uint16_t)_learnedCount;
     strncpy(cfg.primaryChannelName, _primaryChannelName, sizeof(cfg.primaryChannelName) - 1);
     cfg.primaryPskLen = _primaryPskLen;
     memcpy(cfg.primaryPsk, _primaryPsk, sizeof(cfg.primaryPsk));
@@ -4406,12 +4293,16 @@ void MeshService::saveConfig(bool withNodes) {
     }
     cfg.ledNotifications = BSP::getInstance().getLedNotifications();
     cfg.buzzerVolume = BSP::getInstance().getBuzzerVolume();
-    StorageManager::getInstance().saveSettings(cfg);
+    const bool saved = StorageManager::getInstance().saveSettings(cfg);
+    if (_settingsSaveFailed != !saved) {
+        _settingsSaveFailed = !saved;
+        UIEngine::getInstance().requestFullRefresh();
+    }
 
     // NodeDB persistence is heavy (the whole CSV is rewritten). The settings screen saves with
     // withNodes=false on every debounced change; the periodic save and the low-power/shutdown paths
     // call it with the default true, so the node list still reaches the card.
-    if (!withNodes) return;
+    if (!withNodes) return saved;
 
     std::vector<NodeRecord> records;
     for (const auto& n : _nodes) {
@@ -4437,6 +4328,7 @@ void MeshService::saveConfig(bool withNodes) {
         records.push_back(r);
     }
     StorageManager::getInstance().saveNodes(records);
+    return saved;
 }
 
 const char* MeshService::getPresetName(ModemPreset preset) {
@@ -4453,9 +4345,8 @@ const char* MeshService::getPresetName(ModemPreset preset) {
 }
 
 void MeshService::sendAck(uint32_t toNode, uint32_t originalPacketId) {
-    // ACKs bypass the duty budget on purpose (they are protocol-critical), so a flood of spoofed
-    // want_ack frames would make us transmit without any bound. Cap the rate: normal conversations
-    // stay far below this, an attacker gets a few ACKs per second instead of one per frame.
+    // ACKs share the same airtime budget as all other frames. Also cap their
+    // short-term rate so they cannot crowd out queued traffic.
     static uint32_t s_ackWindowStart = 0;
     static uint8_t s_ackWindowCount = 0;
     uint32_t now = millis();
@@ -4468,28 +4359,16 @@ void MeshService::sendAck(uint32_t toNode, uint32_t originalPacketId) {
                  (unsigned)originalPacketId);
         return;
     }
-    s_ackWindowCount++;
-
     uint8_t routingBuf[16];
     size_t rLen = 0;
     // Routing { error_reason = NONE }: field 3, wiretype 0
     routingBuf[rLen++] = (3 << 3) | 0;
     rLen += pbWriteVarint(routingBuf + rLen, 0);
 
-    uint8_t raw[300];
-    size_t rawLen = sizeof(raw);
-    uint32_t pktId = 0;
-    bool usedPki = false;
-    // bypassDutyCycle: an ACK is a few bytes and is protocol-critical (without it the peer marks the
-    // DM as failed after 3 retries), so it must not be swallowed by the hourly budget.
-    if (!sendDataPacket(toNode, 5, routingBuf, rLen, false, false, false, raw, &rawLen, &pktId, &usedPki, originalPacketId, 0,
-                        /*bypassDutyCycle=*/true)) {
-        return;
-    }
-
-    // sendDataPacket() has already transmitted the frame. Queueing it again here sent every ACK twice
-    // (double airtime on the busiest portnum of the mesh) and bypassed the relay queue bound.
-    ESP_LOGI(TAG, "Meshtastic ACK sent to !%08x for packet 0x%08x", (unsigned)toNode, (unsigned)originalPacketId);
+    if (!sendDataPacket(toNode, 5, routingBuf, rLen, false, false, false,
+                        nullptr, nullptr, nullptr, nullptr, originalPacketId)) return;
+    ++s_ackWindowCount;
+    ESP_LOGI(TAG, "Meshtastic ACK queued to !%08x for packet 0x%08x", (unsigned)toNode, (unsigned)originalPacketId);
 }
 
 void MeshService::markMessageAcked(uint32_t id, uint32_t fromNode) {
@@ -4498,6 +4377,7 @@ void MeshService::markMessageAcked(uint32_t id, uint32_t fromNode) {
     bool found = false;
     for (auto& m : _directMessages) {
         if (m.id == id && m.isOutgoing && (fromNode == 0 || m.toNode == fromNode)) {
+            m.isSending = false;
             m.isAcked = true;
             m.isFailed = false;
             found = true;
@@ -4530,6 +4410,7 @@ void MeshService::markMessageFailed(uint32_t id, const char* reason) {
     bool found = false;
     for (auto& m : _directMessages) {
         if (m.id == id && m.isOutgoing) {
+            m.isSending = false;
             m.isFailed = true;
             m.isAcked = false;
             found = true;

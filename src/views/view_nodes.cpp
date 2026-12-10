@@ -10,10 +10,10 @@ namespace MonoMesh {
 
 static constexpr int NODE_CARD_H = 80;
 
-static int nodeCardStep() { return NODE_CARD_H + (viewTop() == 0 ? 7 : 8); }
+static int nodeCardStep() { return NODE_CARD_H + (viewTop() == VIEW_HEADER_MARGIN ? 7 : 8); }
 
 static size_t nodePageSize() {
-    return 1 + (VIEW_BOTTOM - viewBodyTop() - NODE_CARD_H) / nodeCardStep();
+    return 1 + (viewBottom() - viewBodyTop() - NODE_CARD_H) / nodeCardStep();
 }
 
 void ViewNodes::onEnter() {
@@ -227,7 +227,7 @@ void ViewNodes::drawTraceroutePanel(M5GFX& gfx) {
 
 void ViewNodes::draw(M5GFX& gfx) {
     const int top = viewTop();
-    gfx.fillRect(0, top, 480, VIEW_BOTTOM - top, TFT_WHITE);
+    gfx.fillRect(0, top, 480, viewHeight(), TFT_WHITE);
 
     const auto& nodes = MeshService::getInstance().getNodes();
     const size_t pageSize = nodePageSize();
@@ -236,8 +236,7 @@ void ViewNodes::draw(M5GFX& gfx) {
     if (_currentPage > totalPages) _currentPage = totalPages;
 
     // Header (dot-screen bar, black text)
-    headerBackground(gfx, top, VIEW_HEADER_HEIGHT);
-    gfx.drawFastHLine(0, top + VIEW_HEADER_HEIGHT, 480, TFT_BLACK);
+    drawAppHeaderBackground(gfx, top);
     gfx.setTextColor(TFT_BLACK);
     gfx.setTextDatum(textdatum_t::middle_left);
     gfx.setTextSize(2);

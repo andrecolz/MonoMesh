@@ -173,7 +173,7 @@ ViewMap::~ViewMap() {
 // ---------------------------------------------------------------- lifecycle
 
 bool ViewMap::ensureCanvas() {
-    const int height = CARD_Y - mapTop();
+    const int height = cardY() - mapTop();
     if (_canvasReady && canvasHeight() == height) return true;
     releaseCanvas();
     _canvas.setPsram(true);
@@ -219,9 +219,12 @@ void ViewMap::onEnter() {
     ensureCanvas();
     openBasemap();
 
-    const bool sd = StorageManager::getInstance().isSdMounted();
-    if (!_viewInitialised || sd != _sdWasMounted) {
+    const auto& storage = StorageManager::getInstance();
+    const bool sd = storage.isSdMounted();
+    const uint32_t generation = storage.getSdMountGeneration();
+    if (!_viewInitialised || sd != _sdWasMounted || generation != _sdMountGeneration) {
         _sdWasMounted = sd;
+        _sdMountGeneration = generation;
         scanRegions();
         if (!_regions.empty()) {
             if (_regionIndex >= _regions.size()) _regionIndex = 0;
@@ -307,9 +310,12 @@ void ViewMap::applyPendingFocus() {
 void ViewMap::update() {
     applyPendingFocus();
     // SD hot-plug: rescan the maps and drop the cached tiles when the state changes
-    const bool sd = StorageManager::getInstance().isSdMounted();
-    if (sd != _sdWasMounted) {
+    const auto& storage = StorageManager::getInstance();
+    const bool sd = storage.isSdMounted();
+    const uint32_t generation = storage.getSdMountGeneration();
+    if (sd != _sdWasMounted || generation != _sdMountGeneration) {
         _sdWasMounted = sd;
+        _sdMountGeneration = generation;
         scanRegions();
         if (!_regions.empty()) {
             if (_regionIndex >= _regions.size()) _regionIndex = 0;
@@ -1560,7 +1566,7 @@ bool ViewMap::handleTouch(const TouchEvent& ev) {
         }
 
         if (isTap && ev.startX >= FAB_X && ev.startX <= FAB_X + FAB_W) {
-            if (ev.startY >= FAB_LOC_Y && ev.startY <= FAB_LOC_Y + FAB_H) {
+            if (ev.startY >= locationButtonY() && ev.startY <= locationButtonY() + FAB_H) {
                 // "My location": where I am, or - if unknown - where the maps are
                 if (!centerOnNode()) centerOnAvailableTiles();
                 ensureZoomAvailable();
@@ -1569,7 +1575,7 @@ bool ViewMap::handleTouch(const TouchEvent& ev) {
                 saveView(true);
                 return true;
             }
-            if (ev.startY >= FAB_PIN_Y && ev.startY <= FAB_PIN_Y + FAB_H) {
+            if (ev.startY >= pinButtonY() && ev.startY <= pinButtonY() + FAB_H) {
                 MeshService::getInstance().updateLocalPosition(_centerLat, _centerLon, 0);
                 MeshService::getInstance().broadcastPosition();
                 MeshService::getInstance().saveConfig();
@@ -1580,7 +1586,7 @@ bool ViewMap::handleTouch(const TouchEvent& ev) {
             }
         }
 
-        if (isTap && ev.startY >= CARD_Y && ev.startY <= CARD_Y + CARD_H) {
+        if (isTap && ev.startY >= cardY() && ev.startY <= cardY() + CARD_H) {
             const auto& nodes = MeshService::getInstance().getNodes();
             if (!nodes.empty()) {
                 size_t idx = 0;
@@ -1683,8 +1689,7 @@ void ViewMap::draw(M5GFX& gfx) {
 void ViewMap::drawHeader(M5GFX& gfx) {
     // Dot-screen bar (black text) like the other view headers.
     const int top = viewTop();
-    headerBackground(gfx, top, VIEW_HEADER_HEIGHT);
-    gfx.drawFastHLine(0, top + VIEW_HEADER_HEIGHT, 480, TFT_BLACK);
+    drawAppHeaderBackground(gfx, top);
 
     gfx.setTextColor(TFT_BLACK);
     gfx.setTextDatum(textdatum_t::middle_left);
@@ -1717,7 +1722,7 @@ void ViewMap::drawScaleBar(lgfx::LGFXBase& gfx) {
     if (scaleMeters >= 1000.0) snprintf(scaleStr, sizeof(scaleStr), "%.1f km", scaleMeters / 1000.0);
     else snprintf(scaleStr, sizeof(scaleStr), "%.0f m", scaleMeters);
 
-    const int y = CARD_Y - 15; // display coordinates
+    const int y = cardY() - 15; // display coordinates
     gfx.drawFastHLine(20, y, 100, TFT_BLACK);
     gfx.drawFastVLine(20, y - 6, 13, TFT_BLACK);
     gfx.drawFastVLine(120, y - 6, 13, TFT_BLACK);
@@ -1829,8 +1834,8 @@ void ViewMap::drawActionButtons(lgfx::LGFXBase& gfx) {
             break;
         }
     }
-    const int yLoc = FAB_LOC_Y;   // display coordinates
-    const int yPin = FAB_PIN_Y;
+    const int yLoc = locationButtonY();   // display coordinates
+    const int yPin = pinButtonY();
 
     // My location (crosshair) / set position here (pin)
     gfx.fillRoundRect(FAB_X, yLoc, FAB_W, FAB_H, 8, TFT_WHITE);
@@ -1867,8 +1872,8 @@ void ViewMap::drawInfoCard(M5GFX& gfx) {
     const MeshNode* sel = MeshService::getInstance().findNode(_selectedNodeNum);
     if (!sel && !nodes.empty()) sel = &nodes[0];
 
-    gfx.drawRoundRect(10, CARD_Y, 460, CARD_H, 6, TFT_BLACK);
-    gfx.fillRoundRect(12, CARD_Y + 2, 456, CARD_H - 4, 4, TFT_WHITE);
+    gfx.drawRoundRect(10, cardY(), 460, CARD_H, 6, TFT_BLACK);
+    gfx.fillRoundRect(12, cardY() + 2, 456, CARD_H - 4, 4, TFT_WHITE);
     gfx.setTextColor(TFT_BLACK, TFT_WHITE);
     gfx.setTextDatum(textdatum_t::middle_left);
     gfx.setTextSize(1);
@@ -1877,14 +1882,14 @@ void ViewMap::drawInfoCard(M5GFX& gfx) {
         char packName[64];
         sanitizeDisplayText(_usePack ? _pack.name().c_str() : "No mesh node selected", packName, sizeof(packName));
         gfx.drawString(packName[0] ? packName : "No mesh node selected",
-                       22, CARD_Y + CARD_H / 2);
+                       22, cardY() + CARD_H / 2);
         return;
     }
 
     char line1[96];
     snprintf(line1, sizeof(line1), "Node: %s (%s) | SNR: %.1f dB | RSSI: %.0f dBm",
              sel->shortName, sel->longName, sel->snr, sel->rssi);
-    drawStringEllipsized(gfx, line1, 22, CARD_Y + 20, 440);
+    drawStringEllipsized(gfx, line1, 22, cardY() + 20, 440);
 
     // Second line: map credits instead of the node coordinates (asked for explicitly). The .mmap
     // container carries its own attribution; the PNG tree is the OSM "Toner" style.
@@ -1896,7 +1901,7 @@ void ViewMap::drawInfoCard(M5GFX& gfx) {
     } else {
         snprintf(line2, sizeof(line2), "Map data (c) OpenStreetMap contributors | Toner style (Stamen)");
     }
-    gfx.drawString(line2, 22, CARD_Y + 42);
+    gfx.drawString(line2, 22, cardY() + 42);
 }
 
 } // namespace MonoMesh

@@ -18,15 +18,15 @@ namespace {
 constexpr int CARD_H = 60;
 constexpr int SWITCH_X = CONTENT_X + CONTENT_W - 16 - 76; // switch tap zone starts here
 constexpr int FAB_CX = 428;
-constexpr int FAB_CY = 678;
 constexpr int FAB_R = 30;
-constexpr int FAB_TOUCH_TOP = FAB_CY - FAB_R - 6;
+int fabCenterY() { return viewBottom() - 52; }
+int fabTouchTop() { return fabCenterY() - FAB_R - 6; }
 constexpr int TIME_RIGHT = 356;
 
-int alarmCardStep() { return CARD_H + (viewTop() == 0 ? 7 : 8); }
+int alarmCardStep() { return CARD_H + (viewTop() == VIEW_HEADER_MARGIN ? 7 : 8); }
 
 size_t alarmPageSize() {
-    return 1 + (FAB_TOUCH_TOP - viewBodyTop() - CARD_H) / alarmCardStep();
+    return 1 + (fabTouchTop() - viewBodyTop() - CARD_H) / alarmCardStep();
 }
 
 // ---- editor rows ----
@@ -350,9 +350,9 @@ void ViewAlarm::drawList(M5GFX& gfx) {
     }
 
     // Floating + (bottom right, above the nav bar).
-    gfx.fillCircle(FAB_CX, FAB_CY, FAB_R, TFT_BLACK);
-    gfx.fillRect(FAB_CX - 13, FAB_CY - 3, 27, 7, TFT_WHITE);
-    gfx.fillRect(FAB_CX - 3, FAB_CY - 13, 7, 27, TFT_WHITE);
+    gfx.fillCircle(FAB_CX, fabCenterY(), FAB_R, TFT_BLACK);
+    gfx.fillRect(FAB_CX - 13, fabCenterY() - 3, 27, 7, TFT_WHITE);
+    gfx.fillRect(FAB_CX - 3, fabCenterY() - 13, 7, 27, TFT_WHITE);
 }
 
 void ViewAlarm::drawEditor(M5GFX& gfx) {
@@ -484,7 +484,7 @@ bool ViewAlarm::handleListTouch(const TouchEvent& ev) {
 
     // Floating + (square hit box a little larger than the circle).
     if (ev.x >= FAB_CX - FAB_R - 6 && ev.x <= FAB_CX + FAB_R + 6 &&
-        ev.y >= FAB_TOUCH_TOP && ev.y <= FAB_CY + FAB_R + 6) {
+        ev.y >= fabTouchTop() && ev.y <= fabCenterY() + FAB_R + 6) {
         openEditor(-1);
         return true;
     }
@@ -509,8 +509,8 @@ bool ViewAlarm::handleListTouch(const TouchEvent& ev) {
 }
 
 bool ViewAlarm::handleEditorTouch(const TouchEvent& ev) {
-    // Phone-style back gesture: edge swipe right returns to the list.
-    if (isEdgeSwipeRight(ev)) {
+    // An inward swipe from either edge returns to the list.
+    if (isEdgeBackSwipe(ev)) {
         closeEditor();
         return true;
     }

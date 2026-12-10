@@ -11,12 +11,10 @@
 #include <string>
 #include <deque>
 #include <sodium.h>
+#include "firmware_version.h"
 #include "storage_manager.h"
 
 namespace MonoMesh {
-
-// Firmware version shown on the boot banner and in the settings Info page.
-constexpr const char* MONOMESH_VERSION = "1.2";
 
 constexpr uint32_t NODENUM_BROADCAST = 0xFFFFFFFF;
 // NodeDB in RAM. sizeof(MeshNode) is 248 B on the ESP32-S3, so the vector costs ~31 KB here: the
@@ -120,6 +118,7 @@ struct ChatMessage {
     bool isRead = false;
     bool isAcked = false;
     bool isFailed = false;
+    bool isSending = false;
     char timeStr[8] = "";
     char channelPreset[16] = "";
     uint32_t seq = 0;
@@ -129,10 +128,13 @@ struct PendingAck {
     uint32_t packetId = 0;
     uint32_t toNode = 0;
     char text[224] = "";
-    uint8_t retriesLeft = 3;
-    bool retryQueued = false;
+    uint8_t attemptsLeft = 4;
+    bool queued = false;
+    bool requirePki = false;
     uint32_t timeoutMs = 8000;
-    uint32_t lastSentMillis = 0;
+    uint32_t nextAttemptAt = 0;
+    uint32_t nextDiscoveryAt = 0;
+    uint32_t expiresAt = 0;
     // Max on-air frame is 255 B (SX1262/RadioLib): 16B header + 239B encrypted payload.
     uint8_t rawPacket[256] = {0};
     size_t rawPacketLen = 0;
@@ -194,8 +196,8 @@ public:
     bool sendBroadcastMessage(const char* text, const char* channelName = nullptr);
     bool sendDirectMessage(uint32_t toNode, const char* text);
     const std::deque<ChatMessage>& getBroadcastMessages() const { return _broadcastMessages; }
+    const std::deque<ChatMessage>& getDirectMessages() const { return _directMessages; }
     std::vector<ChatMessage> getBroadcastMessagesForPreset(const char* preset) const;
-    std::vector<std::string> getActiveBroadcastPresets() const;
     std::vector<ChatMessage> getDirectMessages(uint32_t nodeNum) const;
     // Cheap counters for the UI: the views only need to know whether the history grew, and copying
     // the whole deque every loop iteration wasted heap (50 messages x ~230 B every 15 ms).
@@ -206,7 +208,6 @@ public:
     uint32_t getUnreadCountForNode(uint32_t nodeNum) const;
     void markChannelMessagesRead(const char* preset);
     void markDirectMessagesRead(uint32_t nodeNum);
-    void markMessagesRead();
 
     // Reset in-RAM history / node DB (the settings screen clears both RAM and storage)
     void clearChatHistory();
@@ -243,6 +244,7 @@ public:
     bool isRadioEnabled() const { return _radioReady; }
     bool isRadioActive() const { return _radioReady && !_radioSuspended; }
     bool radioRequested() const { return _radioRequested; }
+    bool radioOperational();
     void requestRadioEnabled(bool enabled) { _radioRequested = enabled; }
 
     // PKI
@@ -340,6 +342,10 @@ public:
     void setMapDarkTheme(bool en) { _mapDarkTheme = en; }
     bool showStatusBar() const { return _showStatusBar; }
     void setShowStatusBar(bool visible) { _showStatusBar = visible; }
+    bool showNavBar() const { return _showNavBar; }
+    void setShowNavBar(bool visible) { _showNavBar = visible; }
+    bool showDrawerHandle() const { return _showDrawerHandle; }
+    void setShowDrawerHandle(bool visible) { _showDrawerHandle = visible; }
     bool getClockFlip180() const { return _clockFlip180; }
     void setClockFlip180(bool en) { _clockFlip180 = en; }
     // Broadcast intervals (seconds). 0 = disabled for position/NeighborInfo; NodeInfo and telemetry
@@ -370,7 +376,8 @@ public:
     RebroadcastMode getRebroadcastMode() const { return _rebroadcastMode; }
     void setRebroadcastMode(RebroadcastMode mode) { _rebroadcastMode = mode; }
 
-    void saveConfig(bool withNodes = true);
+    bool saveConfig(bool withNodes = true);
+    bool settingsSaveFailed() const { return _settingsSaveFailed; }
     // Force the next periodic NodeDB save to run soon (used after the SD card is remounted: node
     // updates collected while the card was unmounted only live in the NVS mirror otherwise).
     void requestNodePersist();
@@ -391,7 +398,7 @@ public:
     void sortNodesByRecency();               // local node stays first, the rest by last heard
     static void radioTaskEntry(void* arg);   // core-0 RX pump (FIFO -> _rxQueue)
     void radioTaskLoop();
-    bool requestNodeInfo(uint32_t nodeNum);
+    bool requestNodeInfo(uint32_t nodeNum, bool forDirectMessage = false);
     uint8_t getChannelHash() const;
     uint8_t getChannelHashFor(const char* name, const uint8_t* psk, uint8_t pskLen) const;
     // True when the given on-air hash belongs to one of our configured secondary channels, or to the
@@ -411,6 +418,7 @@ private:
     char _localLongName[32] = "MonoMesh-Node";
     char _localShortName[8] = "MM";
     int8_t _txPower = 22; // dBm
+    bool _settingsSaveFailed = false;
     float _frequency = 869.525f; // EU868 Meshtastic default
     RadioRegion _radioRegion = RadioRegion::Eu868;
     uint16_t _frequencySlot = 0;
@@ -423,6 +431,8 @@ private:
     bool _clockFlip180 = false;  // clock face upside down (180°, for an inverted wall mount)
     bool _mapDarkTheme = false;  // map view: inverted palette (device setting)
     bool _showStatusBar = true;
+    bool _showNavBar = true;
+    bool _showDrawerHandle = false;
     uint8_t _dutyCyclePct = 0;   // 0 = region default, 100 = override (no limit)
     RebroadcastMode _rebroadcastMode = RebroadcastMode::All;
     // True while the SX1262 is parked in sleep by the CLOCK power mode: no radio register may be
@@ -473,7 +483,6 @@ private:
     uint32_t _localHashConfirmedBy = 0;      // peer that last confirmed our own channel hash
     uint32_t _lastTxErrorCode = 0;
     uint32_t _lastTxErrorMillis = 0;
-    uint32_t _lastIrqPollMs = 0;   // rate-limits the RX IRQ register poll
     uint32_t _lastUndecodableLog = 0;
     uint32_t _lastRxSummaryLog = 0;
 
@@ -501,6 +510,7 @@ private:
     AutoReplyRate _autoReplyRates[AUTO_REPLY_SLOTS] = {};
     bool allowAutoReply(uint32_t nodeNum);
     TaskHandle_t _radioTask = nullptr;
+    std::atomic<uint32_t> _radioServicedAt{0};
     struct RadioTxFrame {
         uint8_t data[255];
         uint16_t len;
@@ -583,19 +593,16 @@ private:
     std::vector<PendingRelay> _pendingRelays;
 
     // Deferred outbound actions (unicast NodeInfo replies, telemetry/position responses)
-    enum class DeferredKind : uint8_t { NodeInfoUnicast = 0, TelemetryUnicast = 1, PositionUnicast = 2, TracerouteReply = 3, TracerouteRequest = 4, DirectMessagePkiRetry = 5 };
+    enum class DeferredKind : uint8_t { NodeInfoUnicast, TelemetryUnicast, PositionUnicast };
     struct DeferredSend {
         DeferredKind kind = DeferredKind::NodeInfoUnicast;
         uint32_t dest = 0;
         uint32_t atMillis = 0;
-        uint32_t arg = 0;          // traceroute reply id / DM packet id
+        uint32_t arg = 0;          // request id
         float snr = 0.0f;
-        uint8_t attemptsLeft = 0;
-        char text[224] = "";       // full DM text: a 160 B field truncated the PKI retry copy
     };
     std::vector<DeferredSend> _deferredSends;
     bool queueDeferred(DeferredKind kind, uint32_t dest, uint32_t delayMs, uint32_t arg = 0, float snr = 0.0f);
-    void queueDeferredDm(uint32_t dest, const char* text, uint32_t packetId, uint32_t delayMs);
     void processDeferredSends();
     void processAckQueue();
     void processRelayQueue();
@@ -612,7 +619,7 @@ private:
     bool sendDataPacket(uint32_t dest, uint32_t portnum, const uint8_t* payload, size_t payloadLen,
                         bool wantResponse, bool wantAck, bool allowPki, uint8_t* rawOut, size_t* rawLenOut,
                         uint32_t* packetIdOut, bool* usedPkiOut, uint32_t requestId = 0, uint32_t forcedId = 0,
-                        bool bypassDutyCycle = false, const uint8_t* forceKey = nullptr, uint8_t forceKeyLen = 0,
+                        const uint8_t* forceKey = nullptr, uint8_t forceKeyLen = 0,
                         int32_t forceChanHash = -1);
     void sendTelemetryTo(uint32_t dest, bool wantResponse = false, uint32_t requestId = 0);
     void handleNodeInfoRequest(uint32_t from, bool wantResponse, uint32_t requestId = 0);
@@ -640,6 +647,7 @@ private:
     size_t buildPkiOverheadProbe(uint8_t* out) const;
 
     std::vector<MeshNode> _nodes;
+    void appendLiveMessage(std::deque<ChatMessage>& history, const ChatMessage& message);
     std::deque<ChatMessage> _broadcastMessages;
     std::deque<ChatMessage> _directMessages;
 

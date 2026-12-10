@@ -3,10 +3,12 @@
 #include "alarm_service.h"
 #include "bsp_papermono.h"
 #include "mesh_service.h"
+#include "ota_service.h"
 #include "storage_manager.h"
 #include "views/view_alarm.h"
 #include "views/view_calc.h"
 #include "views/view_chat.h"
+#include "views/view_mic.h"
 #include "views/view_nodes.h"
 #include "views/view_map.h"
 #include "views/view_settings.h"
@@ -55,7 +57,7 @@ static constexpr int32_t QM_ROW1_Y = 51;
 static constexpr int32_t QM_ROW2_Y = 131;
 static constexpr int32_t QM_BTN_W = 74;
 static constexpr int32_t QM_BTN_H = 70;
-static constexpr int32_t QM_STEP_W = 66;           // [-] / [+] buttons inside the boxes
+static constexpr int32_t QM_STEP_W = 61;           // [-] / [+] buttons inside the boxes
 static constexpr int32_t QM_STEP_H = 58;
 static constexpr int32_t QM_STEP_X1 = QM_BOX_X + 6;             // [-]
 static constexpr int32_t QM_STEP_X2 = QM_BOX_X + QM_BOX_W - QM_STEP_W - 6; // [+]
@@ -63,6 +65,7 @@ static constexpr int32_t QM_STEP_Y1 = QM_ROW1_Y + 6;
 static constexpr int32_t QM_STEP_Y2 = QM_ROW2_Y + 6;
 static constexpr uint32_t QM_REPEAT_DELAY_MS = 380;
 static constexpr uint32_t QM_REPEAT_INTERVAL_MS = 180;
+static constexpr uint32_t QM_RADIO_HOLD_MS = 550;
 
 // Function drawer geometry. The panel rises from the bottom and stops exactly where the first box
 // of every list starts (8 px below the view header line): the top
@@ -80,9 +83,45 @@ static constexpr int32_t FD_CELL_W = (452 - FD_COL_GAP) / 2;
 static constexpr int32_t FD_CELL_H = 64;
 static constexpr int32_t FD_ROW_STEP = 72;
 static constexpr size_t FD_COLS = 2;
+static constexpr int GESTURE_EDGE_HEIGHT = 24;
+static constexpr int OVERLAY_SWIPE_DISTANCE = 60;
+
+static constexpr int DRAWER_HANDLE_W = 158;
+static constexpr int DRAWER_HANDLE_H = 6;
+static constexpr int DRAWER_HANDLE_X = (480 - DRAWER_HANDLE_W) / 2;
+static constexpr int DRAWER_HANDLE_Y = DISPLAY_HEIGHT - 5 - DRAWER_HANDLE_H;
+static constexpr int DRAWER_HANDLE_TOP = DISPLAY_HEIGHT - 20;
+static constexpr int DRAWER_HANDLE_TOUCH_PADDING = 22;
+
+static bool drawerHandleVisible() {
+    const auto& mesh = MeshService::getInstance();
+    return !mesh.showNavBar() && mesh.showDrawerHandle();
+}
+
+static bool drawerHandleTap(const TouchEvent& ev) {
+    return ev.type == TouchEventType::Click && drawerHandleVisible() &&
+           SWSettings::inRect(ev, DRAWER_HANDLE_X - DRAWER_HANDLE_TOUCH_PADDING, DRAWER_HANDLE_TOP,
+                              DRAWER_HANDLE_W + 2 * DRAWER_HANDLE_TOUCH_PADDING,
+                              DISPLAY_HEIGHT - DRAWER_HANDLE_TOP);
+}
+
+static void drawDrawerHandle(M5GFX& gfx) {
+    constexpr int radius = DRAWER_HANDLE_H / 2;
+    gfx.fillRoundRect(DRAWER_HANDLE_X, DRAWER_HANDLE_Y, DRAWER_HANDLE_W, DRAWER_HANDLE_H, radius, TFT_BLACK);
+    gfx.fillRect(DRAWER_HANDLE_X, DRAWER_HANDLE_Y + radius, DRAWER_HANDLE_W, DRAWER_HANDLE_H - radius, TFT_BLACK);
+}
 
 int viewTop() {
-    return MeshService::getInstance().showStatusBar() ? STATUS_BAR_HEIGHT : 0;
+    return VIEW_HEADER_MARGIN + (MeshService::getInstance().showStatusBar() ? STATUS_BAR_HEIGHT : 0);
+}
+
+int viewBottom() {
+    if (MeshService::getInstance().showNavBar()) return NAV_BAR_TOP;
+    return drawerHandleVisible() ? DRAWER_HANDLE_TOP : DISPLAY_HEIGHT;
+}
+
+ViewBase* UIEngine::currentView() const {
+    return _currentViewIndex >= 0 && _currentViewIndex < (int)_views.size() ? _views[_currentViewIndex] : nullptr;
 }
 
 bool UIEngine::init() {
@@ -94,6 +133,7 @@ bool UIEngine::init() {
     _views.push_back(new ViewSettings()); // View 3 (SET)
     _views.push_back(new ViewAlarm());    // View 4 (ALARM)
     _views.push_back(new ViewCalc());     // View 5 (CALC)
+    _views.push_back(new ViewMic());      // View 6 (MIC)
 
     _currentViewIndex = 0;
     _views[_currentViewIndex]->onEnter();
@@ -117,10 +157,15 @@ void UIEngine::setView(int viewIndex) {
     }
 }
 
+bool UIEngine::isMicViewVisible() const {
+    return _currentViewIndex == MIC_VIEW_INDEX && !_keyboardOpen && !_quickMenuOpen &&
+           !_funcDrawerOpen && !_meshTimePopupOpen && !_alarmPopupOpen;
+}
+
 bool UIEngine::scrollCurrentView(int8_t direction) {
     // While the keyboard or an overlay is on screen the physical buttons must not move the view
     // underneath it: the overlay is what the user is looking at.
-    if (_quickMenuOpen || _keyboardOpen || _funcDrawerOpen || _meshTimePopupOpen) return false;
+    if (_quickMenuOpen || _keyboardOpen || _funcDrawerOpen || _meshTimePopupOpen || _alarmPopupOpen) return false;
     if (_currentViewIndex < 0 || _currentViewIndex >= (int)_views.size()) return false;
     return _views[_currentViewIndex]->scrollPage(direction);
 }
@@ -164,10 +209,9 @@ void UIEngine::closeKeyboard() {
 }
 
 void UIEngine::openQuickMenu() {
-    if (_funcDrawerOpen) return; // the drawer owns the screen: no second overlay on top of it
-    // With the keyboard up the menu would sit over the key rows: its "nav bar" hit zone (y >= 730)
-    // covers SPACE/SEND (728..786), so a tap while typing would navigate to another view instead.
-    if (_keyboardOpen) return;
+    if (_keyboardOpen || _funcDrawerOpen || _alarmPopupOpen || _meshTimePopupOpen) return;
+    const auto* view = currentView();
+    if (view && view->hasModal()) return;
     _quickMenuOpen = true;
     EPDDriver::getInstance().setRefreshMode(RefreshMode::Grayscale);
     _needsFullRedraw = true;
@@ -176,6 +220,7 @@ void UIEngine::openQuickMenu() {
 void UIEngine::closeQuickMenu() {
     if (_quickMenuOpen) {
         finishQuickStep();
+        _quickRadioHold = QuickRadio::None;
         _quickMenuOpen = false;
         EPDDriver::getInstance().setRefreshMode(RefreshMode::Grayscale);
         requestFullRefresh();
@@ -208,7 +253,9 @@ void UIEngine::update() {
     }
 
     auto& mesh = MeshService::getInstance();
-    const bool showMeshTime = mesh.getPendingMeshTime() && !_keyboardOpen && !_quickMenuOpen && !_funcDrawerOpen;
+    auto* view = currentView();
+    const bool showMeshTime = mesh.getPendingMeshTime() && !_keyboardOpen && !_quickMenuOpen &&
+                              !_funcDrawerOpen && !(view && view->hasModal());
     if (showMeshTime != _meshTimePopupOpen) {
         _meshTimePopupOpen = showMeshTime;
         _needsFullRedraw = true;
@@ -218,9 +265,8 @@ void UIEngine::update() {
     // whole content area, and a view that repaints itself asynchronously (the map's settle pass)
     // would otherwise draw over it), while the alarm popup owns the screen, and while the quick menu
     // is open (same overlay-owns-the-panel rule: the map used to paint over the menu).
-    if (!_funcDrawerOpen && !_alarmPopupOpen && !_meshTimePopupOpen && !_quickMenuOpen && _currentViewIndex >= 0 &&
-        _currentViewIndex < (int)_views.size()) {
-        _views[_currentViewIndex]->update();
+    if (!_funcDrawerOpen && !_alarmPopupOpen && !_meshTimePopupOpen && !_quickMenuOpen && view) {
+        view->update();
     }
 
     // Refresh status bar once per minute or when unread/activity state changes
@@ -260,12 +306,23 @@ void UIEngine::update() {
         _needsStatusRedraw = true;
     }
 
-    if (_quickMenuOpen && !_alarmPopupOpen && !_alarmPopupSwallow) updateQuickStep(now);
-    else finishQuickStep();
+    if (_quickMenuOpen && !_alarmPopupOpen && !_alarmPopupSwallow) {
+        updateQuickStep(now);
+        updateQuickRadioHold(now);
+    } else {
+        finishQuickStep();
+        _quickRadioHold = QuickRadio::None;
+    }
 
     // Check touch events
     if (TouchManager::getInstance().hasEvent()) {
         TouchEvent ev = TouchManager::getInstance().popEvent();
+
+        // The finger that opened Settings may still be down over an interactive control.
+        if (_swallowQuickRadioRelease) {
+            if (ev.type != TouchEventType::Move) _swallowQuickRadioRelease = false;
+            if (ev.type != TouchEventType::Down) return;
+        }
 
         // 0. The alarm popup is the topmost overlay: any tap stops the alarm. _alarmPopupSwallow keeps
         // consuming the rest of the gesture after the dismissal (see handleAlarmPopupTouch).
@@ -284,80 +341,71 @@ void UIEngine::update() {
             return;
         }
 
-        // 1. If Quick Menu is open, it consumes touch events
-        if (_quickMenuOpen) {
-            if (handleQuickMenuTouch(ev)) {
-                return;
-            }
+        if (_keyboardOpen) {
+            handleKeyboardTouch(ev);
+            return;
         }
 
-        // 2. If the function drawer is open, it consumes touch events
+        if (view && view->hasModal()) {
+            view->handleTouch(ev);
+            return;
+        }
+
         if (_funcDrawerOpen) {
-            if (handleFuncDrawerTouch(ev)) {
-                return;
-            }
+            handleFuncDrawerTouch(ev);
+            return;
         }
 
-        // 3. Swipe up starting inside the bottom bar opens the function drawer (fast swipe or slow
-        // drag: TouchManager reports the latter as a plain Up). It is checked here, before the
-        // views, because events are routed by the release point: without this a swipe from the bar
-        // ending in the content would page the lists / pan the map.
-        if (!_keyboardOpen && ev.startY >= 730 && abs(ev.x - ev.startX) < 60 &&
-            (ev.y - ev.startY) <= -60 &&
+        if (drawerHandleTap(ev)) {
+            closeQuickMenu();
+            openFuncDrawer();
+            return;
+        }
+
+        if (_quickMenuOpen) {
+            handleQuickMenuTouch(ev);
+            return;
+        }
+
+        const bool navVisible = mesh.showNavBar();
+        const int statusBottom = mesh.showStatusBar() ? STATUS_BAR_HEIGHT : 0;
+        const int bottom = viewBottom();
+        const int top = viewTop();
+        const bool fromStatus = ev.startY < statusBottom;
+        const bool fromTop = fromStatus || ev.startY < GESTURE_EDGE_HEIGHT;
+        const bool fromNav = navVisible && ev.startY >= bottom;
+        const bool fromBottom = fromNav || ev.startY >= DISPLAY_HEIGHT - GESTURE_EDGE_HEIGHT;
+        const int dy = ev.y - ev.startY;
+        const bool vertical = abs(ev.x - ev.startX) < OVERLAY_SWIPE_DISTANCE;
+
+        if (fromBottom && vertical && dy <= -OVERLAY_SWIPE_DISTANCE &&
             (ev.type == TouchEventType::SwipeUp || ev.type == TouchEventType::Up)) {
             openFuncDrawer();
             return;
         }
 
-        // 4. A tap or swipe down starting inside the visible status bar opens the Quick Menu.
-        // Swipes that start lower down belong to the view. TouchManager reports a slow drag as Up,
-        // so check its starting point and travel before handing it to the view under the release.
-        const int contentY = viewTop();
-        if (ev.type == TouchEventType::Click && ev.y >= 0 && ev.y < contentY) {
+        if (fromTop && vertical && dy >= OVERLAY_SWIPE_DISTANCE &&
+            (ev.type == TouchEventType::SwipeDown || ev.type == TouchEventType::Up)) {
             openQuickMenu();
             return;
         }
-        if (ev.startY >= 0 && ev.startY < contentY &&
-            (ev.type == TouchEventType::SwipeDown ||
-             (ev.type == TouchEventType::Up && (ev.y - ev.startY) >= 60))) {
+        if (fromStatus && ev.type == TouchEventType::Click) {
             openQuickMenu();
             return;
         }
 
-        // 4b. A Move of the gesture that opens the drawer/quick menu must not reach the view: the
-        // swipe would pan the map (or scroll a list) before the overlay came up.
-        if (ev.type == TouchEventType::Move) {
-            if ((ev.startY >= VIEW_BOTTOM && !_keyboardOpen) || ev.startY < contentY) {
-                return;
-            }
+        // A gesture reserved for an overlay must not drag the view before the finger lifts.
+        if ((fromTop || fromBottom) && (ev.type == TouchEventType::Down || ev.type == TouchEventType::Move)) {
+            return;
         }
 
-        // 5. If Keyboard is open, it handles touch
-        if (_keyboardOpen) {
-            if (handleKeyboardTouch(ev)) {
-                return;
-            }
-        } else {
-            // 6. Bottom Nav Bar handles touch (Y: 730..800) only when keyboard is closed. Routing a
-            // tap by the release point is fine, but an Up that started in the content is the tail of
-            // a drag (e.g. a map pan) and must not select the tab under the finger.
-            if (!_quickMenuOpen && ev.y >= 730 && ev.y <= 800 &&
-                (ev.type == TouchEventType::Click || ev.startY >= 730)) {
-                if (handleNavBarTouch(ev)) {
-                    return;
-                }
-            }
+        if (fromNav && ev.y >= bottom) {
+            handleNavBarTouch(ev);
+            return;
         }
 
-        // 7. Current active view handles touch. The gesture must have started in the content area:
-        // a drag/tap that began on the status bar or on the nav bar is an overlay gesture, not a
-        // tap on the view (views treat Up as a click), and the overlays have already had their say.
-        const int viewBottomLimit = _keyboardOpen ? 430 : VIEW_BOTTOM;
-        if (!_quickMenuOpen && ev.y >= contentY && ev.y < viewBottomLimit &&
-            ev.startY >= contentY && ev.startY < VIEW_BOTTOM) {
-            if (_views[_currentViewIndex]->handleTouch(ev)) {
-                return;
-            }
+        if (view && ev.y >= top && ev.y < bottom && ev.startY >= top && ev.startY < bottom) {
+            view->handleTouch(ev);
         }
     }
 }
@@ -377,7 +425,7 @@ void UIEngine::render() {
         EPDDriver::getInstance().setRefreshMode(RefreshMode::Grayscale);
         gfx.fillScreen(TFT_WHITE);
 
-        const bool statusBarEnabled = viewTop() > 0;
+        const bool statusBarEnabled = MeshService::getInstance().showStatusBar();
         if (statusBarEnabled) drawStatusBar(gfx);
 
         if (_currentViewIndex >= 0 && _currentViewIndex < (int)_views.size()) {
@@ -386,8 +434,10 @@ void UIEngine::render() {
 
         if (_keyboardOpen) {
             drawKeyboard(gfx);
-        } else {
+        } else if (MeshService::getInstance().showNavBar()) {
             drawNavBar(gfx);
+        } else if (drawerHandleVisible()) {
+            drawDrawerHandle(gfx);
         }
 
         if (_quickMenuOpen) {
@@ -412,6 +462,11 @@ void UIEngine::render() {
             drawAlarmPopup(gfx);
         }
 
+        if (isMicViewVisible()) {
+            // Btn Down spans about 10 mm on the left side of the portrait panel.
+            gfx.fillRoundRect(4, 139, 6, 92, 3, TFT_BLACK);
+        }
+
         EPDDriver::getInstance().flush();
         return;
     }
@@ -422,7 +477,7 @@ void UIEngine::render() {
         EPDDriver::getInstance().flushRect(QM_X, QM_Y, QM_W, QM_H);
     }
 
-    if (_needsStatusRedraw && (viewTop() > 0 || _quickMenuOpen) &&
+    if (_needsStatusRedraw && (MeshService::getInstance().showStatusBar() || _quickMenuOpen) &&
         !_funcDrawerOpen && !_alarmPopupOpen) {
         _needsStatusRedraw = false;
         drawStatusBar(gfx);
@@ -430,10 +485,11 @@ void UIEngine::render() {
         EPDDriver::getInstance().flushRect(0, 0, 480, _quickMenuOpen ? QM_Y : STATUS_BAR_HEIGHT);
     }
 
-    if (_needsNavRedraw && !_keyboardOpen && !_quickMenuOpen && !_funcDrawerOpen && !_alarmPopupOpen) {
+    if (_needsNavRedraw && MeshService::getInstance().showNavBar() &&
+        !_keyboardOpen && !_quickMenuOpen && !_funcDrawerOpen && !_alarmPopupOpen && !_meshTimePopupOpen) {
         _needsNavRedraw = false;
         drawNavBar(gfx);
-        EPDDriver::getInstance().flushRect(0, 730, 480, 70);
+        EPDDriver::getInstance().flushRect(0, NAV_BAR_TOP, 480, NAV_BAR_HEIGHT);
     }
 }
 
@@ -535,6 +591,12 @@ void UIEngine::drawStatusBar(M5GFX& gfx) {
         iconX -= 37;
     }
     if (connectivity.bluetoothEnabled()) drawBluetoothIcon(gfx, iconX, 23, TFT_BLACK);
+
+    if (MeshService::getInstance().settingsSaveFailed()) {
+        gfx.setTextSize(1);
+        gfx.setTextDatum(textdatum_t::middle_left);
+        gfx.drawString("SAVE FAILED", 110, 24);
+    }
 
     // 3. Notification Badge - width follows the text: "[100]" in size 2 is 60 px and used to spill
     // out of the fixed 42 px box.
@@ -688,12 +750,23 @@ static void drawNavIcon(M5GFX& gfx, int index, int cx, int cy, uint16_t color, u
             }
             break;
         }
+        case 6: { // MIC: voice waveform
+            constexpr int BAR_WIDTH = 4;
+            constexpr int BAR_SPACING = 6;
+            constexpr int HEIGHTS[] = {6, 14, 24, 34, 20, 12, 6};
+            int x = cx - 3 * BAR_SPACING - BAR_WIDTH / 2;
+            for (const int height : HEIGHTS) {
+                gfx.fillRoundRect(x, cy - height / 2, BAR_WIDTH, height, BAR_WIDTH / 2, color);
+                x += BAR_SPACING;
+            }
+            break;
+        }
     }
 }
 
 void UIEngine::drawNavBar(M5GFX& gfx) {
     // Height: 70 px (Y: 730..799)
-    gfx.fillRect(0, 730, 480, 70, TFT_WHITE);
+    gfx.fillRect(0, NAV_BAR_TOP, 480, NAV_BAR_HEIGHT, TFT_WHITE);
 
     for (size_t i = 0; i < NUM_NAV_ITEMS; ++i) {
         const int viewIndex = _navHistory[i];
@@ -704,11 +777,11 @@ void UIEngine::drawNavBar(M5GFX& gfx) {
         // obvious at a glance.
         const uint16_t bg = isActive ? TFT_BLACK : TFT_WHITE;
         const uint16_t fg = isActive ? TFT_WHITE : TFT_BLACK;
-        gfx.drawRoundRect(bx, 730, NAV_ITEM_WIDTH, 62, 5, TFT_BLACK);
-        gfx.fillRoundRect(bx + 1, 731, NAV_ITEM_WIDTH - 2, 60, 4, bg);
+        gfx.drawRoundRect(bx, NAV_BAR_TOP, NAV_ITEM_WIDTH, 62, 5, TFT_BLACK);
+        gfx.fillRoundRect(bx + 1, NAV_BAR_TOP + 1, NAV_ITEM_WIDTH - 2, 60, 4, bg);
 
         int cx = bx + NAV_ITEM_WIDTH / 2;
-        int cy = 761;
+        int cy = NAV_BAR_TOP + 31;
         drawNavIcon(gfx, viewIndex, cx, cy, fg, bg);
     }
 }
@@ -883,15 +956,15 @@ void UIEngine::drawKeyboard(M5GFX& gfx) {
 }
 
 bool UIEngine::handleKeyboardTouch(const TouchEvent& ev) {
-    // 1. Swipe right to close keyboard
-    if (ev.type == TouchEventType::SwipeRight) {
+    // Close with the existing right swipe or an inward edge swipe.
+    if (ev.type == TouchEventType::SwipeRight || isEdgeBackSwipe(ev)) {
         closeKeyboard();
         return true;
     }
 
     // 2. Click outside the keyboard (Y < 430) closes the keyboard only if QuickMenu is not active
     if (!_quickMenuOpen && (ev.type == TouchEventType::Click || ev.type == TouchEventType::Up)) {
-        if (ev.y >= viewTop() && ev.y < 430) {
+        if (ev.y >= (MeshService::getInstance().showStatusBar() ? STATUS_BAR_HEIGHT : 0) && ev.y < 430) {
             closeKeyboard();
             return true;
         }
@@ -1283,9 +1356,51 @@ void UIEngine::finishQuickStep() {
     }
 }
 
+UIEngine::QuickRadio UIEngine::quickRadioAt(int x, int y) {
+    const bool firstRow = y >= QM_ROW1_Y && y < QM_ROW1_Y + QM_BTN_H;
+    if (firstRow && x >= QM_COL2_X && x < QM_COL2_X + QM_BTN_W) return QuickRadio::LoRa;
+    if (x >= QM_COL3_X && x < QM_COL3_X + QM_BTN_W) {
+        if (firstRow) return QuickRadio::Wifi;
+        if (y >= QM_ROW2_Y && y < QM_ROW2_Y + QM_BTN_H) return QuickRadio::Bluetooth;
+    }
+    return QuickRadio::None;
+}
+
+void UIEngine::updateQuickRadioHold(uint32_t now) {
+    auto& touch = TouchManager::getInstance();
+    if (_quickRadioHold == QuickRadio::None || !touch.isPressed() ||
+        touch.peekEvent().type == TouchEventType::Down) {
+        return;
+    }
+    int16_t x, y;
+    touch.getCoordinates(x, y);
+    if (quickRadioAt(x, y) != _quickRadioHold) {
+        _quickRadioHold = QuickRadio::None;
+    } else if (static_cast<int32_t>(now - _quickRadioHoldAt) >= 0) {
+        _swallowQuickRadioRelease = true;
+        openQuickRadioSettings(_quickRadioHold);
+    }
+}
+
+void UIEngine::openQuickRadioSettings(QuickRadio radio) {
+    using Page = ViewSettings::Page;
+    Page page;
+    switch (radio) {
+        case QuickRadio::LoRa: page = Page::Radio; break;
+        case QuickRadio::Wifi: page = Page::Wifi; break;
+        case QuickRadio::Bluetooth: page = Page::Bluetooth; break;
+        case QuickRadio::None: return;
+    }
+    closeQuickMenu();
+    setView(SETTINGS_VIEW_INDEX);
+    static_cast<ViewSettings*>(currentView())->gotoPage(page);
+}
+
 bool UIEngine::handleQuickMenuTouch(const TouchEvent& ev) {
     if (ev.type == TouchEventType::Down) {
         finishQuickStep();
+        _quickRadioHold = quickRadioAt(ev.x, ev.y);
+        _quickRadioHoldAt = millis() + QM_RADIO_HOLD_MS;
         _quickStep = quickStepAt(ev.x, ev.y);
         if (_quickStep != QuickStep::None) {
             _quickRepeatAt = millis() + QM_REPEAT_DELAY_MS;
@@ -1293,18 +1408,33 @@ bool UIEngine::handleQuickMenuTouch(const TouchEvent& ev) {
         }
         return true;
     }
+    if (ev.type != TouchEventType::Move) {
+        const auto radio = _quickRadioHold;
+        _quickRadioHold = QuickRadio::None;
+        if ((ev.type == TouchEventType::Click || ev.type == TouchEventType::Up) &&
+            ev.durationMs >= QM_RADIO_HOLD_MS && quickRadioAt(ev.startX, ev.startY) != QuickRadio::None) {
+            // A slow redraw can span the hold deadline and the release in the same frame.
+            if (radio != QuickRadio::None) {
+                int16_t x, y;
+                TouchManager::getInstance().getCoordinates(x, y);
+                if (quickRadioAt(x, y) == radio) openQuickRadioSettings(radio);
+            }
+            return true;
+        }
+    }
+
     // A gesture that began on a stepper is consumed there, even if it ends outside the panel.
     if (quickStepAt(ev.startX, ev.startY) != QuickStep::None) return true;
 
-    // 1. Swipe left-to-right to close quick menu
-    if (ev.type == TouchEventType::SwipeRight) {
+    // Close with the existing right swipe or an inward edge swipe.
+    if (ev.type == TouchEventType::SwipeRight || isEdgeBackSwipe(ev)) {
         closeQuickMenu();
         return true;
     }
 
     // 2. Click on Bottom Nav Bar while Quick Menu is open:
     // Close quick menu AND navigate to tapped app/view directly (single refresh)!
-    if (ev.y >= 730 && ev.y <= 800) {
+    if (MeshService::getInstance().showNavBar() && ev.y >= viewBottom()) {
         if (ev.type == TouchEventType::Click || ev.type == TouchEventType::Up) {
             _quickMenuOpen = false;
             EPDDriver::getInstance().setRefreshMode(RefreshMode::Grayscale);
@@ -1326,27 +1456,33 @@ bool UIEngine::handleQuickMenuTouch(const TouchEvent& ev) {
     // 4. Power Off button (X: 14..88, Y: 51..121)
     if (ev.x >= QM_COL1_X && ev.x <= QM_COL1_X + QM_BTN_W &&
         ev.y >= QM_ROW1_Y && ev.y <= QM_ROW1_Y + QM_BTN_H) {
+        auto& ota = OtaService::getInstance();
+        if (ota.installing() || ota.bootVerificationPending()) {
+            closeQuickMenu();
+            return true;
+        }
         _quickMenuOpen = false;
         MeshService::getInstance().saveConfig();
         BSP::getInstance().powerOff("Power Off");
         return true;
     }
 
-    if (ev.x >= QM_COL2_X && ev.x < QM_COL2_X + QM_BTN_W &&
-        ev.y >= QM_ROW1_Y && ev.y < QM_ROW1_Y + QM_BTN_H) {
-        auto& mesh = MeshService::getInstance();
-        mesh.requestRadioEnabled(!mesh.radioRequested());
-        return true;
-    }
-
-    if (ev.x >= QM_COL3_X && ev.x < QM_COL3_X + QM_BTN_W) {
-        auto& connectivity = ConnectivityService::getInstance();
-        if (ev.y >= QM_ROW1_Y && ev.y < QM_ROW1_Y + QM_BTN_H) {
-            connectivity.setWifiEnabled(!connectivity.wifiRequested());
-        } else if (ev.y >= QM_ROW2_Y && ev.y < QM_ROW2_Y + QM_BTN_H) {
-            connectivity.setBluetoothEnabled(!connectivity.bluetoothRequested());
+    auto& connectivity = ConnectivityService::getInstance();
+    switch (quickRadioAt(ev.x, ev.y)) {
+        case QuickRadio::LoRa: {
+            if (OtaService::getInstance().bootVerificationPending()) return true;
+            auto& mesh = MeshService::getInstance();
+            mesh.requestRadioEnabled(!mesh.radioRequested());
+            return true;
         }
-        return true;
+        case QuickRadio::Wifi:
+            connectivity.setWifiEnabled(!connectivity.wifiRequested());
+            return true;
+        case QuickRadio::Bluetooth:
+            connectivity.setBluetoothEnabled(!connectivity.bluetoothRequested());
+            return true;
+        case QuickRadio::None:
+            break;
     }
 
     // ================= ROW 2 TOUCH =================
@@ -1389,7 +1525,7 @@ bool UIEngine::handleQuickMenuTouch(const TouchEvent& ev) {
 // curve are wiped, exactly like the quick menu wipes its bottom ones.
 void UIEngine::drawFuncDrawer(M5GFX& gfx) {
     const int panelTop = viewBodyTop();
-    const int panelH = 800 - panelTop + 2 * FD_R; // bottom corners fall off-screen
+    const int panelH = DISPLAY_HEIGHT - panelTop + 2 * FD_R; // bottom corners fall off-screen
 
     gfx.fillRoundRect(0, panelTop, 480, panelH, FD_R, TFT_BLACK);
     gfx.fillRoundRect(FD_T, panelTop + FD_T, 480 - 2 * FD_T, panelH - FD_T, FD_R - FD_T, TFT_WHITE);
@@ -1420,8 +1556,8 @@ void UIEngine::drawFuncDrawer(M5GFX& gfx) {
 }
 
 bool UIEngine::handleFuncDrawerTouch(const TouchEvent& ev) {
-    // Exit gesture: the usual swipe from the left border towards the right.
-    if (isEdgeSwipeRight(ev)) {
+    // An inward swipe from either edge closes the drawer.
+    if (isEdgeBackSwipe(ev)) {
         closeFuncDrawer();
         return true;
     }

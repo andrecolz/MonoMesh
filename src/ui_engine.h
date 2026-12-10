@@ -41,6 +41,7 @@ public:
     // View Navigation
     void setView(int viewIndex);
     int getCurrentViewIndex() const { return _currentViewIndex; }
+    bool isMicViewVisible() const;
     // Pagination from the physical buttons: direction -1 = page up, +1 = page down. Returns false
     // when an overlay (keyboard/quick menu) owns the screen or the view has no pages.
     bool scrollCurrentView(int8_t direction);
@@ -91,19 +92,21 @@ private:
 
     // Function catalogue: order of the drawer cells (fixed), never reordered by usage. Names are
     // English; the ones that do not fit a 222 px cell get shortened.
-    static constexpr size_t NUM_APPS = 6;
+    static constexpr int SETTINGS_VIEW_INDEX = 3;
+    static constexpr int MIC_VIEW_INDEX = 6;
+    static constexpr size_t NUM_APPS = 7;
     AppEntry _apps[NUM_APPS] = {
         { "CHAT", 0 },
         { "NODES", 1 },
         { "MAP", 2 },
-        { "SETTINGS", 3 },
+        { "SETTINGS", SETTINGS_VIEW_INDEX },
         { "ALARM", 4 },
-        { "CALC", 5 }
+        { "CALC", 5 },
+        { "MIC", MIC_VIEW_INDEX }
     };
-    int _navHistory[NUM_NAV_ITEMS] = { 0, 1, 2, 3 };
+    int _navHistory[NUM_NAV_ITEMS] = { 0, 1, 2, SETTINGS_VIEW_INDEX };
 
     // Status Bar & Redraw tracking
-    uint32_t _lastStatusUpdate = 0;
     bool _lastChargingState = false;
     uint8_t _lastRadioIcons = 0;
     bool _needsQuickRedraw = false;
@@ -125,6 +128,15 @@ private:
     void applyQuickStep();
     void finishQuickStep();
 
+    enum class QuickRadio : uint8_t { None, LoRa, Wifi, Bluetooth };
+    QuickRadio _quickRadioHold = QuickRadio::None;
+    uint32_t _quickRadioHoldAt = 0;
+    bool _swallowQuickRadioRelease = false;
+
+    static QuickRadio quickRadioAt(int x, int y);
+    void updateQuickRadioHold(uint32_t now);
+    void openQuickRadioSettings(QuickRadio radio);
+
     // Function Drawer Overlay State
     bool _funcDrawerOpen = false;
 
@@ -144,6 +156,7 @@ private:
     KeyShift _keyShift = KeyShift::Off;
     std::function<void(const std::string&)> _onKeyboardSend;
 
+    ViewBase* currentView() const;
     void drawStatusBar(M5GFX& gfx);
     void drawNavBar(M5GFX& gfx);
     void drawKeyboard(M5GFX& gfx);

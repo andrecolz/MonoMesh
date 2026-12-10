@@ -18,9 +18,8 @@ enum class AlarmTone : uint8_t {
 // the status bar and the clock face) and drives the ringtone. The visual side (popup in the UI,
 // clock face + name in standby/clock) is owned by UIEngine and main.cpp, which follow isRinging().
 //
-// Trigger rule: an enabled alarm whose hour/minute match the RTC minute fires once; until the minute
-// changes no other alarm can fire (two alarms on the same minute: the first one rings). A one-date
-// alarm disables itself when it starts ringing, never when it is dismissed.
+// Each alarm fires once per matching RTC minute. Due alarms wait in order
+// while another alarm rings. One-date alarms disable themselves when they start.
 class AlarmService {
 public:
     static AlarmService& getInstance() {
@@ -90,9 +89,10 @@ private:
         uint16_t offMs;
     };
 
-    // Last fired alarm minute, as a day*1440+minute key: suppresses re-triggers within the minute and
-    // keeps two same-minute alarms from ringing one after the other.
     void checkNow();
+    bool queueMatches(int y, int mo, int d, int weekday, int hour, int minute, bool requirePowerWake);
+    void startNext();
+    void saveFiredMinutes();
     void startRinging(size_t index);
     void tickTone();
     void tickPreview();
@@ -103,7 +103,9 @@ private:
     bool _ringing = false;
     size_t _ringingIndex = 0;
     uint32_t _lastPollMs = 0;
-    int32_t _firedKey = -1;
+    int32_t _firedMinutes[MAX_ALARMS] = {};
+    int32_t _queuedMinutes[MAX_ALARMS] = {};
+    int32_t _legacyFiredMinute = -1;
 
     const ToneStep* _toneSteps = nullptr;
     uint8_t _toneCount = 0;

@@ -119,6 +119,7 @@ static void drawErrorIcon(M5GFX& gfx, int x, int y, uint16_t color) {
 // Chat bubbles and the compose box align with the conversation list cards.
 static constexpr int CHAT_SIDE_MARGIN = 14;
 static constexpr int COMPOSE_BOX_W = 480 - 2 * CHAT_SIDE_MARGIN;
+static int composeTop() { return viewBottom() - 66; }
 
 // ---------------------------------------------------------------- chat bubble geometry
 // Bubbles are content sized (up to a max width) and aligned left for incoming, right for outgoing,
@@ -238,7 +239,7 @@ static std::vector<std::string> wrapText(const char* text, size_t maxCharsPerLin
 // header and reserves 20 px per wrapped text line.
 static std::vector<size_t> computeChatPageStarts(const std::vector<ChatMessage>& msgs) {
     const int top = viewBodyTop();
-    constexpr int BOTTOM_Y = 652;
+    const int bottom = composeTop() - 12;
 
     std::vector<size_t> starts;
     size_t i = 0;
@@ -247,7 +248,7 @@ static std::vector<size_t> computeChatPageStarts(const std::vector<ChatMessage>&
         int y = top;
         while (i < msgs.size()) {
             int boxH = 32 + (int)wrapText(msgs[i].text, BUBBLE_LINE_CHARS).size() * BUBBLE_LINE_H;
-            if (y + boxH > BOTTOM_Y && y > top) break; // always show at least one bubble
+            if (y + boxH > bottom && y > top) break; // always show at least one bubble
             y += boxH + BUBBLE_GAP;
             ++i;
         }
@@ -256,12 +257,11 @@ static std::vector<size_t> computeChatPageStarts(const std::vector<ChatMessage>&
     return starts;
 }
 
-static std::string formatLastMessageTime(uint32_t msgTimestamp, const char* msgTimeStr) {
+static std::string formatLastMessageTime(uint32_t nowUnix, uint32_t msgTimestamp, const char* msgTimeStr) {
     if (!msgTimeStr || !msgTimeStr[0] || strcmp(msgTimeStr, "--:--") == 0) {
         return "";
     }
 
-    uint32_t nowUnix = BSP::getInstance().getRtcUnix();
     if (nowUnix > 1700000000UL && msgTimestamp > 1700000000UL) {
         // Compare calendar days in local time, not UTC (otherwise "today" breaks near midnight)
         const int32_t tzSecs = (int32_t)BSP::getInstance().getTimezoneOffset() * 3600;
@@ -305,59 +305,56 @@ static std::string formatLastMessageTime(uint32_t msgTimestamp, const char* msgT
 }
 
 std::vector<ConvItem> ViewChat::getConversationList() const {
+    const auto& mesh = MeshService::getInstance();
     std::vector<ConvItem> items;
+    items.reserve(mesh.getSecondaryChannels().size() + mesh.getDirectMessages().size() + 1);
 
-    // 1. Broadcast Channels per preset
-    auto activePresets = MeshService::getInstance().getActiveBroadcastPresets();
-    for (const auto& pr : activePresets) {
-        ConvItem ci = {};
-        ci.isChannel = true;
-        ci.channelPreset = pr;
-        ci.nodeNum = 0;
-        ci.unread = MeshService::getInstance().getUnreadCountForChannel(pr.c_str());
-        auto msgs = MeshService::getInstance().getBroadcastMessagesForPreset(pr.c_str());
-        ci.latestSeq = msgs.empty() ? 0 : msgs.back().seq;
-        ci.lastHeard = 0;
-        if (!msgs.empty()) {
-            ci.lastTimestamp = msgs.back().timestamp;
-            std::string t = formatLastMessageTime(msgs.back().timestamp, msgs.back().timeStr);
-            strncpy(ci.timeStr, t.c_str(), sizeof(ci.timeStr) - 1);
-            ci.timeStr[sizeof(ci.timeStr) - 1] = '\0';
-        } else {
-            ci.lastTimestamp = 0;
-            ci.timeStr[0] = '\0';
-        }
-        items.push_back(ci);
+    const auto channelItem = [&](const char* label) -> ConvItem& {
+        auto existing = std::find_if(items.begin(), items.end(), [label](const ConvItem& item) {
+            return item.channelPreset == label;
+        });
+        if (existing != items.end()) return *existing;
+        items.emplace_back(ConvItem{});
+        auto& item = items.back();
+        item.isChannel = true;
+        item.channelPreset = label;
+        return item;
+    };
+    const auto accumulate = [](ConvItem& item, const ChatMessage& message) {
+        if (!message.isRead && !message.isOutgoing) ++item.unread;
+        item.latestSeq = message.seq;
+        item.lastTimestamp = message.timestamp;
+        strncpy(item.timeStr, message.timeStr, sizeof(item.timeStr) - 1);
+    };
+
+    const char* primary = MeshService::getPresetName(mesh.getModemPreset());
+    channelItem(primary);
+    for (const auto& channel : mesh.getSecondaryChannels()) {
+        if (channel.enabled) channelItem(channel.name);
+    }
+    for (const auto& message : mesh.getBroadcastMessages()) {
+        accumulate(channelItem(message.channelPreset[0] ? message.channelPreset : primary), message);
     }
 
-    // 2. Direct Messages (Nodes)
-    const auto& nodes = MeshService::getInstance().getNodes();
-    uint32_t localNum = MeshService::getInstance().getLocalNodeNum();
-    for (const auto& n : nodes) {
-        if (n.nodeNum == localNum) continue;
-        ConvItem ci = {};
-        ci.isChannel = false;
-        ci.channelPreset = "";
-        ci.nodeNum = n.nodeNum;
-        ci.shortName = (strlen(n.shortName) > 0) ? n.shortName : n.idStr;
-        ci.unread = MeshService::getInstance().getUnreadCountForNode(n.nodeNum);
-        ci.hasPublicKey = n.hasPublicKey;
-        ci.keyVerified = n.keyVerified;
-        auto msgs = MeshService::getInstance().getDirectMessages(n.nodeNum);
-        // Skip conversations that were never started: a node we merely heard is not a chat.
-        if (msgs.empty() && ci.unread == 0) continue;
-        ci.latestSeq = msgs.empty() ? 0 : msgs.back().seq;
-        ci.lastHeard = n.lastHeard;
-        if (!msgs.empty()) {
-            ci.lastTimestamp = msgs.back().timestamp;
-            std::string t = formatLastMessageTime(msgs.back().timestamp, msgs.back().timeStr);
-            strncpy(ci.timeStr, t.c_str(), sizeof(ci.timeStr) - 1);
-            ci.timeStr[sizeof(ci.timeStr) - 1] = '\0';
-        } else {
-            ci.lastTimestamp = 0;
-            ci.timeStr[0] = '\0';
+    const size_t firstDm = items.size();
+    for (const auto& message : mesh.getDirectMessages()) {
+        const uint32_t peer = message.isOutgoing ? message.toNode : message.fromNode;
+        if (peer == mesh.getLocalNodeNum()) continue;
+        auto existing = std::find_if(items.begin() + firstDm, items.end(), [peer](const ConvItem& item) {
+            return item.nodeNum == peer;
+        });
+        if (existing == items.end()) {
+            const auto* node = mesh.findNode(peer);
+            if (!node) continue;
+            items.emplace_back(ConvItem{});
+            existing = items.end() - 1;
+            existing->nodeNum = peer;
+            existing->shortName = node->shortName[0] ? node->shortName : node->idStr;
+            existing->lastHeard = node->lastHeard;
+            existing->hasPublicKey = node->hasPublicKey;
+            existing->keyVerified = node->keyVerified;
         }
-        items.push_back(ci);
+        accumulate(*existing, message);
     }
 
     // Sort: most recent activity (highest latestSeq) first
@@ -383,12 +380,12 @@ static constexpr int CONV_CARD_H = 60;
 static constexpr int CONV_CARD_STEP = CONV_CARD_H + 8;
 
 static size_t conversationPageSize() {
-    return 1 + (VIEW_BOTTOM - viewBodyTop() - CONV_CARD_H) / CONV_CARD_STEP;
+    return 1 + (viewBottom() - viewBodyTop() - CONV_CARD_H) / CONV_CARD_STEP;
 }
 
 void ViewChat::drawConversationList(M5GFX& gfx) {
     const int top = viewTop();
-    gfx.fillRect(0, top, 480, VIEW_BOTTOM - top, TFT_WHITE);
+    gfx.fillRect(0, top, 480, viewHeight(), TFT_WHITE);
 
     auto items = getConversationList();
 
@@ -399,8 +396,7 @@ void ViewChat::drawConversationList(M5GFX& gfx) {
 
     // Header (dot-screen bar, black text). The title is inset 3 px from the card edge (x 14):
     // with the 1 px card border the text at 14 looked glued to / slightly left of the list boxes.
-    headerBackground(gfx, top, VIEW_HEADER_HEIGHT);
-    gfx.drawFastHLine(0, top + VIEW_HEADER_HEIGHT, 480, TFT_BLACK);
+    drawAppHeaderBackground(gfx, top);
     gfx.setTextColor(TFT_BLACK);
     gfx.setTextDatum(textdatum_t::middle_left);
     gfx.setTextSize(2);
@@ -424,8 +420,10 @@ void ViewChat::drawConversationList(M5GFX& gfx) {
     size_t endIdx = std::min(startIdx + pageSize, items.size());
 
     int y = viewBodyTop();
+    const uint32_t now = BSP::getInstance().getRtcUnix();
     for (size_t i = startIdx; i < endIdx; ++i) {
         const auto& it = items[i];
+        const auto timeLabel = formatLastMessageTime(now, it.lastTimestamp, it.timeStr);
         int cardH = CONV_CARD_H;
         gfx.drawRoundRect(14, y, 452, cardH, 6, TFT_BLACK);
         gfx.fillRoundRect(16, y + 2, 448, cardH - 4, 4, TFT_WHITE);
@@ -472,7 +470,7 @@ void ViewChat::drawConversationList(M5GFX& gfx) {
             else snprintf(bStr, sizeof(bStr), "[%u]", (unsigned)it.unread);
             gfx.setTextSize(2);
             int bw = gfx.textWidth(bStr) + 12;
-            const int timeW = (it.timeStr[0] != '\0') ? gfx.textWidth(it.timeStr) : 0;
+            const int timeW = (!timeLabel.empty()) ? gfx.textWidth(timeLabel.c_str()) : 0;
             const int labelEnd = 26 + gfx.textWidth(label);
             if (it.unread > 9 && labelEnd + 8 + timeW + 8 + bw > 456) {
                 snprintf(bStr, sizeof(bStr), "9+");
@@ -489,11 +487,11 @@ void ViewChat::drawConversationList(M5GFX& gfx) {
         }
 
         // Timestamp / Relative elapsed time on the right
-        if (it.timeStr[0] != '\0') {
+        if (!timeLabel.empty()) {
             gfx.setTextColor(TFT_BLACK, TFT_WHITE);
             gfx.setTextDatum(textdatum_t::middle_right);
             gfx.setTextSize(2);
-            gfx.drawString(it.timeStr, timeX, y + cardH / 2);
+            gfx.drawString(timeLabel.c_str(), timeX, y + cardH / 2);
         }
 
         y += CONV_CARD_STEP;
@@ -502,7 +500,7 @@ void ViewChat::drawConversationList(M5GFX& gfx) {
 
 void ViewChat::drawChatMessages(M5GFX& gfx) {
     const int top = viewTop();
-    gfx.fillRect(0, top, 480, VIEW_BOTTOM - top, TFT_WHITE);
+    gfx.fillRect(0, top, 480, viewHeight(), TFT_WHITE);
 
     // Messages for active conversation
     std::vector<ChatMessage> msgs;
@@ -519,8 +517,7 @@ void ViewChat::drawChatMessages(M5GFX& gfx) {
     }
 
     // Conversation header (dot-screen bar, black text)
-    headerBackground(gfx, top, VIEW_HEADER_HEIGHT);
-    gfx.drawFastHLine(0, top + VIEW_HEADER_HEIGHT, 480, TFT_BLACK);
+    drawAppHeaderBackground(gfx, top);
     gfx.setTextColor(TFT_BLACK);
     gfx.setTextDatum(textdatum_t::middle_left);
     gfx.setTextSize(2);
@@ -607,6 +604,9 @@ void ViewChat::drawChatMessages(M5GFX& gfx) {
             if (msg.isOutgoing && msg.isFailed) {
                 gfx.drawString(timeStr, headRight - 16, boxY + BUBBLE_HEAD_Y);
                 drawErrorIcon(gfx, headRight - 11, boxY + BUBBLE_HEAD_Y, TFT_BLACK);
+            } else if (msg.isOutgoing && msg.isSending) {
+                gfx.drawString(timeStr, headRight - 16, boxY + BUBBLE_HEAD_Y);
+                gfx.drawString("...", headRight, boxY + BUBBLE_HEAD_Y);
             } else if (msg.isOutgoing) {
                 // Checkmark (single = sent, double = ACK) flush with the bubble's right padding.
                 if (msg.isAcked) {
@@ -632,14 +632,14 @@ void ViewChat::drawChatMessages(M5GFX& gfx) {
         }
     }
 
-    // Compose Bar at Bottom of Workspace (Y: 664..724)
-    gfx.drawFastHLine(0, 664, 480, TFT_BLACK);
-    gfx.drawRoundRect(CHAT_SIDE_MARGIN, 672, COMPOSE_BOX_W, 48, 6, TFT_BLACK);
-    gfx.fillRoundRect(CHAT_SIDE_MARGIN + 2, 674, COMPOSE_BOX_W - 4, 44, 4, TFT_LIGHTGRAY);
+    const int composeY = composeTop();
+    gfx.drawFastHLine(0, composeY, 480, TFT_BLACK);
+    gfx.drawRoundRect(CHAT_SIDE_MARGIN, composeY + 8, COMPOSE_BOX_W, 48, 6, TFT_BLACK);
+    gfx.fillRoundRect(CHAT_SIDE_MARGIN + 2, composeY + 10, COMPOSE_BOX_W - 4, 44, 4, TFT_LIGHTGRAY);
     gfx.setTextColor(TFT_BLACK, TFT_LIGHTGRAY);
     gfx.setTextDatum(textdatum_t::middle_left);
     gfx.setTextSize(2);
-    gfx.drawString(" > Write message...", CHAT_SIDE_MARGIN + 15, 696);
+    gfx.drawString(" > Write message...", CHAT_SIDE_MARGIN + 15, composeY + 32);
 }
 
 void ViewChat::draw(M5GFX& gfx) {
@@ -767,9 +767,8 @@ bool ViewChat::scrollPage(int8_t direction) {
 }
 
 bool ViewChat::handleChatTouch(const TouchEvent& ev) {
-    // 1. Edge swipe right (from the left border) to return to the conversation list, like the
-    // settings page: a horizontal drag in the middle of the chat must not exit the conversation.
-    if (isEdgeSwipeRight(ev)) {
+    // Return to the conversation list only for an inward swipe from an edge.
+    if (isEdgeBackSwipe(ev)) {
         returnToList();
         return true;
     }
@@ -810,7 +809,7 @@ bool ViewChat::handleChatTouch(const TouchEvent& ev) {
 
     // 4. Tap Compose Bar (with vertical padding around the box)
     if (ev.x >= CHAT_SIDE_MARGIN && ev.x < CHAT_SIDE_MARGIN + COMPOSE_BOX_W &&
-        ev.y >= 660 && ev.y <= 728) {
+        ev.y >= composeTop() - 4 && ev.y < viewBottom() - 1) {
         if (s_mode == ChatMode::ChannelChat) {
             const std::string preset = s_activeChannelPreset;
             UIEngine::getInstance().openKeyboard("", [preset](const std::string& text) {

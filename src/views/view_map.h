@@ -37,13 +37,13 @@ private:
     // ---- geometry, shared by draw() and handleTouch() so the hit boxes cannot drift ----
     static int mapTop() { return viewTop() + VIEW_HEADER_HEIGHT + 1; }
     static constexpr int MAP_CX = 240;
-    static constexpr int CARD_Y = 660;
+    static int cardY() { return viewBottom() - 70; }
     static constexpr int CARD_H = 60;
     static constexpr int FAB_X = 412;
     static constexpr int FAB_W = 54;
     static constexpr int FAB_H = 54;
-    static constexpr int FAB_LOC_Y = 540;              // "my location"
-    static constexpr int FAB_PIN_Y = 600;              // "set position here"
+    static int locationButtonY() { return cardY() - 120; }
+    static int pinButtonY() { return cardY() - 60; }
     static constexpr int TILE_PX = 256;
     static constexpr int TILE_SLOTS = 24;              // decoded tiles kept in RAM
     // Web Mercator levels this view shifts safely. A zoom byte read from a container
@@ -118,9 +118,9 @@ private:
     double _centerLon = 9.1900;
     int _zoomLevel = 13;
     uint32_t _selectedNodeNum = 0;
-    bool _showNodeInfo = true;
 
     std::vector<int> _zooms;     // zoom levels really present on the SD card (ascending)
+    uint32_t _sdMountGeneration = 0;
     bool _sdWasMounted = false;
     bool _viewInitialised = false;
 

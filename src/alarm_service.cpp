@@ -1,4 +1,5 @@
 #include "alarm_service.h"
+#include <algorithm>
 #include "bsp_papermono.h"
 #include <esp_log.h>
 #include <Preferences.h>
@@ -41,6 +42,10 @@ int32_t toSerialDays(int y, int m, int d) {
 
 void addDays(int& y, int& m, int& d, int days) {
     d += days;
+    while (d < 1) {
+        if (--m == 0) { m = 12; --y; }
+        d += daysInMonth(y, m);
+    }
     while (d > daysInMonth(y, m)) {
         d -= daysInMonth(y, m);
         if (++m > 12) {
@@ -64,24 +69,12 @@ bool alarmMatches(const AlarmRecord& a, int y, int mo, int d, int rtcWeekday, in
 
 } // namespace
 
-// The "already fired in this minute" marker must survive an unexpected reboot inside the same
-// minute: checkNow() would otherwise ring the alarm a second time right after a crash/reset.
-static void persistFiredKey(int32_t key) {
-    Preferences p;
-    if (p.begin("monomesh", false)) {
-        p.putInt("firedMin", key);
-        p.end();
+void AlarmService::saveFiredMinutes() {
+    Preferences pref;
+    if (pref.begin("monomesh", false) &&
+        pref.putBytes("alarmFired", _firedMinutes, sizeof(_firedMinutes)) != sizeof(_firedMinutes)) {
+        ESP_LOGW(TAG, "Could not persist alarm occurrences");
     }
-}
-
-static int32_t loadFiredKey() {
-    Preferences p;
-    int32_t v = -1;
-    if (p.begin("monomesh", true)) {
-        v = p.getInt("firedMin", -1);
-        p.end();
-    }
-    return v;
 }
 
 void AlarmService::sanitize(AlarmRecord& a) {
@@ -112,7 +105,17 @@ void AlarmService::init() {
     _alarms.clear();
     _ringing = false;
     _ringingIndex = 0;
-    _firedKey = loadFiredKey();
+    memset(_firedMinutes, 0, sizeof(_firedMinutes));
+    memset(_queuedMinutes, 0, sizeof(_queuedMinutes));
+    _legacyFiredMinute = -1;
+    Preferences fired;
+    if (fired.begin("monomesh", true)) {
+        if (fired.isKey("alarmFired"))
+            fired.getBytes("alarmFired", _firedMinutes, sizeof(_firedMinutes));
+        else
+            _legacyFiredMinute = fired.getInt("firedMin", -1);
+        fired.end();
+    }
     StorageManager::getInstance().loadAlarms(_alarms);
     if (_alarms.size() > MAX_ALARMS) _alarms.resize(MAX_ALARMS);
 
@@ -126,92 +129,106 @@ void AlarmService::init() {
             int y = 0, mo = 0, d = 0, hh = 0, mm = 0, ss = 0;
             BSP::getInstance().getLocalDateTime(y, mo, d, hh, mm, ss);
             int wd = BSP::getInstance().getLocalWeekday();
-            const int wakeHh = hh, wakeMm = mm;
             const int32_t bootMinute = toSerialDays(y, mo, d) * 1440 + hh * 60 + mm;
+            int32_t scheduledMinute = -1;
             Preferences wakePrefs;
             if (wakePrefs.begin("alarmwake", false)) {
-                const int32_t scheduledMinute = wakePrefs.getInt("minute", -1);
-                const auto index = wakePrefs.getUChar("index", UINT8_MAX);
+                scheduledMinute = wakePrefs.getInt("minute", -1);
                 wakePrefs.remove("minute");
                 wakePrefs.end();
-                if (scheduledMinute <= bootMinute && scheduledMinute >= bootMinute - 5 &&
-                    index < _alarms.size() && _alarms[index].enabled && _alarms[index].powerWake) {
-                    _firedKey = bootMinute;
-                    persistFiredKey(_firedKey);
-                    startRinging(index);
-                }
             }
-            // The boot (SD mount, radio init, e-paper splash) takes seconds: if it crosses the
-            // minute the RTC alarm fired in, the exact-minute match below would never hit and the
-            // alarm would be silently lost. Try the previous minute, including across midnight.
-            for (int back = 0; back < 2 && !_ringing; ++back) {
-                for (size_t i = 0; i < _alarms.size(); ++i) {
-                    if (_alarms[i].powerWake && alarmMatches(_alarms[i], y, mo, d, wd, hh, mm)) {
-                        ESP_LOGI(TAG, "Power-on wake by the RTC alarm: ringing '%s'", _alarms[i].name);
-                        startRinging(i);
-                        _firedKey = bootMinute;
-                        persistFiredKey(_firedKey);
-                        break;
-                    }
+
+            // The RTC may already show the next minute after a slow boot.
+            const int64_t elapsed = (int64_t)bootMinute - scheduledMinute;
+            if (scheduledMinute > 0 && elapsed >= 0 && elapsed <= 5) {
+                int scheduledClock = hh * 60 + mm - elapsed;
+                int sy = y, sm = mo, sd = d, swd = wd;
+                if (scheduledClock < 0) {
+                    scheduledClock += 1440;
+                    addDays(sy, sm, sd, -1);
+                    swd = (wd + 6) % 7;
                 }
-                if (_ringing || back == 1) break;
-                if (--mm < 0) {
-                    mm = 59;
-                    if (--hh < 0) {
-                        hh = 23;
-                        wd = (wd + 6) % 7;
-                        if (--d == 0) {
-                            if (--mo == 0) { mo = 12; --y; }
-                            d = daysInMonth(y, mo);
-                        }
-                    }
+                queueMatches(sy, sm, sd, swd, scheduledClock / 60, scheduledClock % 60, true);
+            }
+            if (!queueMatches(y, mo, d, wd, hh, mm, true)) {
+                int previous = hh * 60 + mm - 1;
+                if (previous < 0) {
+                    previous += 1440;
+                    addDays(y, mo, d, -1);
+                    wd = (wd + 6) % 7;
                 }
+                queueMatches(y, mo, d, wd, previous / 60, previous % 60, true);
             }
-            if (!_ringing) {
-                ESP_LOGW(TAG, "RTC alarm wake, but no enabled alarm matches %02d:%02d", wakeHh, wakeMm);
-            }
+            startNext();
+            if (!_ringing) ESP_LOGW(TAG, "RTC alarm wake without a matching enabled alarm");
         }
     }
     ESP_LOGI(TAG, "Alarm service ready: %u alarm(s)", (unsigned)_alarms.size());
 }
 
 void AlarmService::update() {
-    if (_ringing) {
-        _previewing = false; // an alarm always wins over a preview
-        tickTone();
-        return;
-    }
-    tickPreview();
-    checkNow();
+    pollLowPower();
+    if (!_ringing) tickPreview();
 }
 
 void AlarmService::pollLowPower() {
     tickTone();
-    if (_ringing) return;
     const uint32_t now = millis();
-    if (now - _lastPollMs < LOW_POWER_POLL_MS) return;
-    _lastPollMs = now;
-    checkNow();
+    if (now - _lastPollMs >= LOW_POWER_POLL_MS) {
+        _lastPollMs = now;
+        checkNow();
+    }
+    startNext();
 }
 
 void AlarmService::checkNow() {
-    if (_ringing || _alarms.empty()) return;
-    // The RTC may not be set yet (or was lost): never fire against a bogus clock.
-    if (!BSP::getInstance().isRtcValid()) return;
+    if (_alarms.empty() || !BSP::getInstance().isRtcValid()) return;
 
-    int y = 0, mo = 0, d = 0, hh = 0, mm = 0, ss = 0;
+    int y, mo, d, hh, mm, ss;
     BSP::getInstance().getLocalDateTime(y, mo, d, hh, mm, ss);
-    const int32_t key = ((int32_t)toSerialDays(y, mo, d) * 1440) + hh * 60 + mm;
-    if (key == _firedKey) return; // already fired (and maybe dismissed) in this minute
+    queueMatches(y, mo, d, BSP::getInstance().getLocalWeekday(), hh, mm, false);
+}
 
-    const int wd = BSP::getInstance().getLocalWeekday();
-    for (size_t i = 0; i < _alarms.size(); ++i) {
-        if (!alarmMatches(_alarms[i], y, mo, d, wd, hh, mm)) continue;
-        startRinging(i);
-        _firedKey = key;
-        persistFiredKey(key);
-        return;
+bool AlarmService::queueMatches(int y, int mo, int d, int weekday, int hour, int minute, bool requirePowerWake) {
+    const int32_t key = toSerialDays(y, mo, d) * 1440 + hour * 60 + minute;
+    if (requirePowerWake) {
+        const auto wakes = [&](const AlarmRecord& alarm) {
+            return alarm.powerWake && alarmMatches(alarm, y, mo, d, weekday, hour, minute);
+        };
+        if (std::none_of(_alarms.begin(), _alarms.end(), wakes)) return false;
     }
+
+    bool matched = false;
+    for (size_t i = 0; i < _alarms.size(); ++i) {
+        if (!alarmMatches(_alarms[i], y, mo, d, weekday, hour, minute)) continue;
+        matched = true;
+        if (key == _firedMinutes[i] || _queuedMinutes[i] != 0) continue;
+        // A legacy build could only ring the first matching alarm. Preserve
+        // its acknowledgement while allowing the other matching alarms.
+        if (key == _legacyFiredMinute) {
+            _legacyFiredMinute = -1;
+            _firedMinutes[i] = key;
+            saveFiredMinutes();
+        } else {
+            _queuedMinutes[i] = key;
+        }
+    }
+    return matched;
+}
+
+void AlarmService::startNext() {
+    if (_ringing) return;
+    size_t index = _alarms.size();
+    for (size_t i = 0; i < _alarms.size(); ++i) {
+        if (_queuedMinutes[i] != 0 && (index == _alarms.size() || _queuedMinutes[i] < _queuedMinutes[index])) {
+            index = i;
+        }
+    }
+    if (index == _alarms.size()) return;
+    _firedMinutes[index] = _queuedMinutes[index];
+    _queuedMinutes[index] = 0;
+    saveFiredMinutes();
+    startRinging(index);
 }
 
 void AlarmService::startRinging(size_t index) {
@@ -346,6 +363,10 @@ bool AlarmService::updateAlarm(size_t index, const AlarmRecord& a) {
     if (index >= _alarms.size()) return false;
     AlarmRecord copy = a;
     sanitize(copy);
+    const auto& old = _alarms[index];
+    if (!copy.enabled || old.repeat != copy.repeat || old.daysMask != copy.daysMask ||
+        old.year != copy.year || old.month != copy.month || old.day != copy.day ||
+        old.hour != copy.hour || old.minute != copy.minute) _queuedMinutes[index] = 0;
     _alarms[index] = copy;
     return true; // the caller persists (debounced)
 }
@@ -353,8 +374,19 @@ bool AlarmService::updateAlarm(size_t index, const AlarmRecord& a) {
 bool AlarmService::removeAlarm(size_t index) {
     if (index >= _alarms.size()) return false;
     ESP_LOGI(TAG, "Alarm removed: '%s'", _alarms[index].name);
-    _alarms.erase(_alarms.begin() + (int)index);
+    if (_ringing) {
+        if (_ringingIndex == index) dismiss();
+        else if (_ringingIndex > index) --_ringingIndex;
+    }
+    _alarms.erase(_alarms.begin() + index);
+    for (size_t i = index; i < _alarms.size(); ++i) {
+        _firedMinutes[i] = _firedMinutes[i + 1];
+        _queuedMinutes[i] = _queuedMinutes[i + 1];
+    }
+    _firedMinutes[_alarms.size()] = 0;
+    _queuedMinutes[_alarms.size()] = 0;
     save();
+    saveFiredMinutes();
     return true;
 }
 
@@ -362,6 +394,7 @@ bool AlarmService::setEnabled(size_t index, bool enabled) {
     if (index >= _alarms.size()) return false;
     if (_alarms[index].enabled == enabled) return true;
     _alarms[index].enabled = enabled;
+    if (!enabled) _queuedMinutes[index] = 0;
     save();
     return true;
 }
@@ -468,7 +501,7 @@ bool AlarmService::armRtcAlarm() {
     if (wakePrefs.begin("alarmwake", false)) {
         const int32_t scheduledMinute = (today + bestDelta) * 1440 + a.hour * 60 + a.minute;
         wakePrefs.remove("minute");
-        if (wakePrefs.putUChar("index", (uint8_t)bestIdx) == 1) wakePrefs.putInt("minute", scheduledMinute);
+        wakePrefs.putInt("minute", scheduledMinute);
         wakePrefs.end();
     }
     return true;

@@ -8,6 +8,8 @@
 #include "epd_driver.h"
 #include "touch_manager.h"
 #include "mesh_service.h"
+#include "mic_recorder.h"
+#include "ota_service.h"
 #include "storage_manager.h"
 #include "ui_engine.h"
 
@@ -40,9 +42,13 @@ static constexpr uint8_t CLOCK_PEEK_BRIGHTNESS = 25;
 static constexpr uint32_t CLOCK_PEEK_MS = 3500;
 static constexpr uint32_t CLOCK_PEEK_SLICE_MS = 250; // sleep cap so the light goes off on time
 
+static uint32_t s_btnDownUpdateAt = 0;
+static bool s_btnDownDefaultGesture = false;
+
 using namespace MonoMesh;
 
 void setup() {
+    OtaService::getInstance().beginBootVerification();
     Serial.begin(115200);
     delay(200);
 
@@ -62,12 +68,14 @@ void setup() {
     uint8_t initBrightness = StorageManager::getQuickFrontlight();
 
     // 1. Initialize Board Support Package (Power rails, I2C, M5PM1, M5IOE1) with saved brightness
-    if (!BSP::getInstance().init(initBrightness)) {
+    const bool boardReady = BSP::getInstance().init(initBrightness);
+    if (!boardReady) {
         ESP_LOGE(TAG, "BSP Initialization failed!");
     }
 
     // 2. Initialize Storage Subsystem (NVS + MicroSD SDMMC)
-    if (!StorageManager::getInstance().init()) {
+    const bool storageReady = StorageManager::getInstance().init();
+    if (!storageReady) {
         ESP_LOGW(TAG, "StorageManager partial init");
     }
 
@@ -76,24 +84,28 @@ void setup() {
     pinMode(GPIO_NUM_3, INPUT_PULLUP);
 
     // 3. Initialize E-Paper Driver (SSD1677)
-    if (!EPDDriver::getInstance().init()) {
+    const bool displayReady = EPDDriver::getInstance().init();
+    if (!displayReady) {
         ESP_LOGE(TAG, "EPD Driver Initialization failed!");
     }
 
     // 4. Initialize Touch Manager (FT6336G)
-    if (!TouchManager::getInstance().init()) {
+    const bool touchReady = TouchManager::getInstance().init();
+    if (!touchReady) {
         ESP_LOGE(TAG, "Touch Manager Initialization failed!");
     }
 
     // 5. Initialize LoRa Meshtastic Service (SX1262)
-    if (!MeshService::getInstance().init()) {
+    const bool meshReady = MeshService::getInstance().init();
+    if (!meshReady) {
         ESP_LOGE(TAG, "Mesh Service Initialization failed!");
     }
 
     ConnectivityService::getInstance().init();
 
     // 6. Initialize UI Engine and Views
-    if (!UIEngine::getInstance().init()) {
+    const bool uiReady = UIEngine::getInstance().init();
+    if (!uiReady) {
         ESP_LOGE(TAG, "UI Engine Initialization failed!");
     }
 
@@ -106,6 +118,8 @@ void setup() {
 
     // Initial render
     UIEngine::getInstance().render();
+    OtaService::getInstance().completeBootSetup(
+        boardReady && storageReady && displayReady && touchReady && meshReady && uiReady);
 
     ESP_LOGI(TAG, "MonoMesh System Ready! Node ID: %s (%s)",
              MeshService::getInstance().getLocalIdStr(),
@@ -323,6 +337,9 @@ static void handleLowPowerMode() {
         M5.BtnB.wasClicked();
 
         bsp.exitLowPower(mesh.getFrontlight());
+        s_btnDownUpdateAt = M5.BtnB.getUpdateMsec();
+        s_btnDownDefaultGesture = false;
+        MicRecorder::getInstance().handleButton(M5.BtnB.isPressed(), false);
         // The peek-light deadline must not survive the exit: re-entering within CLOCK_PEEK_MS would
         // otherwise "expire" a light nobody turned on and force the user's frontlight to 0.
         s_clockLightUntil = 0;
@@ -428,6 +445,9 @@ void loop() {
     }
 
     ConnectivityService::getInstance().update();
+    StorageManager::getInstance().updateSdCard();
+    auto& ota = OtaService::getInstance();
+    ota.update();
 
     // 0. Update Board Support Package (Buzzer, LEDs, GPS)
     BSP::getInstance().update();
@@ -444,34 +464,49 @@ void loop() {
     // 2c. Alarms: match the RTC and drive the ringtone. UIEngine turns isRinging() into the popup.
     AlarmService::getInstance().update();
 
-    // 3. Physical buttons: BtnA = page up (hold = quick menu), BtnB = page down (hold = full refresh).
-    // M5Unified reports a click only for a short press, so a hold can never trigger both actions.
-    // While the alarm rings any button only stops it: the view underneath must not page.
-    const bool alarmStop = AlarmService::getInstance().isRinging() &&
-                           (M5.BtnA.wasClicked() || M5.BtnA.wasHold() ||
-                            M5.BtnB.wasClicked() || M5.BtnB.wasHold());
+    // BtnA pages up or opens the quick menu. BtnB pages down or refreshes the
+    // panel, except while the MIC view is visible.
+    auto& ui = UIEngine::getInstance();
+    const bool micVisible = ui.isMicViewVisible();
+    const bool alarmRinging = AlarmService::getInstance().isRinging();
+    auto& btnDown = M5.BtnB;
+    const uint32_t downUpdateAt = btnDown.getUpdateMsec();
+    const bool downUpdated = downUpdateAt != s_btnDownUpdateAt;
+    if (downUpdated) {
+        s_btnDownUpdateAt = downUpdateAt;
+        // A gesture belongs to the screen where it started, even if a touch
+        // changes apps while the physical button is still down.
+        if (btnDown.wasPressed()) s_btnDownDefaultGesture = !micVisible && !alarmRinging;
+    }
+    const bool downClicked = downUpdated && btnDown.wasClicked();
+    const bool downHeld = downUpdated && btnDown.wasHold();
+    const bool alarmStop = alarmRinging &&
+                           (M5.BtnA.wasClicked() || M5.BtnA.wasHold() || downClicked || downHeld);
+    MicRecorder::getInstance().handleButton(btnDown.isPressed(),
+        micVisible && !alarmRinging && !ota.installing());
     if (alarmStop) {
         AlarmService::getInstance().dismiss();
     }
 
     if (!alarmStop && M5.BtnA.wasHold()) {
         ESP_LOGI(TAG, "BtnA held -> Opening Quick Menu");
-        UIEngine::getInstance().openQuickMenu();
+        ui.openQuickMenu();
     } else if (!alarmStop && M5.BtnA.wasClicked()) {
-        bool moved = UIEngine::getInstance().scrollCurrentView(-1);
+        bool moved = ui.scrollCurrentView(-1);
         if (moved) ESP_LOGI(TAG, "BtnA clicked -> page up");
         else ESP_LOGD(TAG, "BtnA clicked -> page up ignored (overlay open or first page)");
     }
 
-    if (!alarmStop && M5.BtnB.wasHold()) {
-        ESP_LOGI(TAG, "BtnB held -> Manual Full Clear Anti-Ghosting");
-        EPDDriver::getInstance().fullClear();
-        UIEngine::getInstance().requestFullRefresh();
-    } else if (!alarmStop && M5.BtnB.wasClicked()) {
-        bool moved = UIEngine::getInstance().scrollCurrentView(+1);
-        if (moved) ESP_LOGI(TAG, "BtnB clicked -> page down");
-        else ESP_LOGD(TAG, "BtnB clicked -> page down ignored (overlay open or last page)");
+    if (!alarmStop && !micVisible && s_btnDownDefaultGesture) {
+        if (downHeld) {
+            ESP_LOGI(TAG, "BtnB held -> Manual Full Clear Anti-Ghosting");
+            EPDDriver::getInstance().fullClear();
+            ui.requestFullRefresh();
+        } else if (downClicked) {
+            ui.scrollCurrentView(+1);
+        }
     }
+    if (downClicked || downHeld) s_btnDownDefaultGesture = false;
 
     // 4. Physical Power Button Handling (PM1 PMIC). The configured action is one of the four
     // low-power modes: 0 = power off, 1 = standby, 2 = clock, 3 = standby+clock. While the alarm
@@ -479,7 +514,7 @@ void loop() {
     if (BSP::getInstance().checkPowerButton()) {
         if (AlarmService::getInstance().isRinging()) {
             AlarmService::getInstance().dismiss();
-        } else {
+        } else if (!ota.installing() && !ota.bootVerificationPending()) {
             MeshService::getInstance().saveConfig();
             const uint8_t action = MeshService::getInstance().getPowerBtnAction();
             if (action == 0) {
@@ -494,10 +529,11 @@ void loop() {
     }
 
     // 5. Update UI logic
-    UIEngine::getInstance().update();
+    ui.update();
 
     // 6. Render active frame if dirty
-    UIEngine::getInstance().render();
+    ui.render();
+    ota.checkBootHealth();
 
     // Small yield for FreeRTOS tasks & watchdog
     vTaskDelay(pdMS_TO_TICKS(15));

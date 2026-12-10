@@ -22,7 +22,7 @@ constexpr int CARET_H = 40;
 // ---- keypad geometry ----
 constexpr int KEY_X = 14;
 constexpr int KEY_W = 107;
-constexpr int KEY_BASE_H = 88;
+constexpr int KEY_BOTTOM_GAP = 10;
 constexpr int KEY_GAP = 8;
 constexpr int KEY_TOP_OFFSET = 164; // from the top of the display area
 constexpr int KEY_STEP_X = KEY_W + KEY_GAP; // 4 columns: 14 .. 466 like every list card
@@ -60,7 +60,9 @@ bool isDigitChar(char c) {
     return c >= '0' && c <= '9';
 }
 
-int keyHeight() { return KEY_BASE_H + (STATUS_BAR_HEIGHT - viewTop()) / KEY_ROWS; }
+int keyHeight() {
+    return (viewBottom() - viewBodyTop() - KEY_TOP_OFFSET - KEY_BOTTOM_GAP - (KEY_ROWS - 1) * KEY_GAP) / KEY_ROWS;
+}
 
 void keyRect(int index, int& x, int& y) {
     x = KEY_X + (index % 4) * KEY_STEP_X;

@@ -141,7 +141,6 @@ public:
     bool setLoRaPower(bool enabled);
     void setFrontlight(uint8_t brightnessPercent);
     uint8_t getFrontlight() const { return _currentBrightness; }
-    void setLed(bool red, uint8_t greenPercent, uint8_t bluePercent);
     void setLedRxActivity(uint16_t durationMs = 60);
     void setLedTxActivity(uint16_t durationMs = 80);
 
@@ -228,6 +227,7 @@ private:
     BSP() = default;
     ~BSP() = default;
 
+    void setLed(uint16_t greenDuty, uint16_t blueDuty);
     void drawStandbyScreen();
     void drawShutdownScreen(const char* title, const char* subtitle, const char* bottomLabel);
     void shutdownHardware();
@@ -250,6 +250,7 @@ private:
     bool _pm1Ready = false;
     bool _loraPowerConfigured = false;
     bool _ioe1Ready = false;
+    uint32_t _ioe1Frequency = 0;
     PowerMode _powerMode = PowerMode::None;
     uint32_t _wakeCooldownUntil = 0;
     uint8_t _currentBrightness = 30;
@@ -261,6 +262,10 @@ private:
     uint8_t _lastNonZeroVolume = 2;
     uint32_t _buzzerOffUntil = 0;
     uint32_t _ledOffUntil = 0;
+    int16_t _ledGreenDuty = -1;
+    int16_t _ledBlueDuty = -1;
+    bool _recordingLedActive = false;
+    uint32_t _recordingLedStart = 0;
     bool _buzzerActive = false;
     uint16_t _buzzerFreq = 2700; // last LEDC frequency programmed (skip redundant timer reconfig)
     uint32_t _lowPowerStartMillis = 0;

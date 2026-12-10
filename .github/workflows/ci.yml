@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*.*.*']
   pull_request:
   workflow_dispatch:
 
@@ -62,3 +63,72 @@ jobs:
         with:
           name: MonoMesh-factory-bin
           path: dist/MonoMesh.factory.bin
+
+      - name: Stage OTA release inputs
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: MonoMesh-OTA-inputs
+          if-no-files-found: error
+          path: |
+            .pio/build/m5paper-mono/bootloader.bin
+            .pio/build/m5paper-mono/partitions.bin
+            .pio/build/m5paper-mono/firmware.bin
+          include-hidden-files: true
+
+  release:
+    name: Publish signed OTA release
+    if: github.repository == 'andrecolz/MonoMesh' && startsWith(github.ref, 'refs/tags/v')
+    needs: [tools, firmware]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency: monomesh-release-${{ github.ref }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: MonoMesh-OTA-inputs
+          path: ota-build
+      - uses: actions/download-artifact@v4
+        with:
+          name: MonoMesh-factory-bin
+          path: dist/ota
+
+      - name: Sign release manifest
+        id: sign
+        env:
+          OTA_SIGNING_KEY: ${{ secrets.OTA_SIGNING_KEY }}
+        run: |
+          if [ -z "$OTA_SIGNING_KEY" ]; then
+            echo '::notice::OTA_SIGNING_KEY is unset. Use local signing to publish this build.'
+            exit 0
+          fi
+          umask 077
+          key_file=$(mktemp)
+          trap 'rm -f -- "$key_file"' EXIT
+          printf '%s\n' "$OTA_SIGNING_KEY" > "$key_file"
+          python3 tools/make_ota_release.py --tag "$GITHUB_REF_NAME" --build-dir ota-build --key "$key_file"
+          echo 'ready=true' >> "$GITHUB_OUTPUT"
+
+      - name: Publish all release assets
+        if: steps.sign.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft); then
+            if [ "$draft" != true ]; then
+              echo 'This tag already has a published release.'
+              exit 0
+            fi
+          else
+            notes="docs/releases/$GITHUB_REF_NAME.md"
+            if [ -f "$notes" ]; then
+              gh release create "$GITHUB_REF_NAME" --verify-tag --draft --notes-file "$notes"
+            else
+              gh release create "$GITHUB_REF_NAME" --verify-tag --draft --generate-notes
+            fi
+          fi
+          gh release upload "$GITHUB_REF_NAME" --clobber dist/ota/monomesh-ota.txt \
+            dist/ota/monomesh-paper-mono.bin dist/ota/MonoMesh-USB-migration.zip dist/ota/MonoMesh.factory.bin
+          gh release edit "$GITHUB_REF_NAME" --draft=false --latest

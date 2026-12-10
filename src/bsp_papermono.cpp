@@ -1,4 +1,5 @@
 #include "bsp_papermono.h"
+#include "mic_recorder.h"
 #include "alarm_service.h"
 #include "clock_mode.h"
 #include "epd_driver.h"
@@ -16,6 +17,7 @@ static constexpr const char* TAG = "MonoMesh-BSP";
 // Shared PM1/IOE1 bus speeds: Fast Mode is attempted first, 100 kHz is the guaranteed fallback
 static constexpr uint32_t I2C_FREQ_FAST = 400000;
 static constexpr uint32_t I2C_FREQ_SAFE = 100000;
+static constexpr uint16_t LED_MAX_DUTY = 4095;
 
 namespace {
 // Program the buzzer LEDC channel. Reconfiguring the timer on every note added a small click and
@@ -82,10 +84,16 @@ bool BSP::init(uint8_t initialBrightness) {
     // 1. Initialize M5Unified first (sets up M5.In_I2C and board autodetect)
     auto cfg = M5.config();
     cfg.clear_display = false;
-    cfg.internal_mic  = false;
+    cfg.internal_mic  = true;
     cfg.internal_spk  = false;
     cfg.internal_imu  = false;
     M5.begin(cfg);
+    auto micCfg = M5.Mic.config();
+    micCfg.over_sampling = 1;
+    micCfg.magnification = 2;
+    micCfg.dma_buf_len = 256;
+    micCfg.dma_buf_count = 32; // absorb brief SD write stalls without losing samples
+    M5.Mic.config(micCfg);
 
     // Immediately enforce desired brightness to eliminate the 100% startup flash
     M5.Display.setBrightness(initialBrightness * 255 / 100);
@@ -153,6 +161,7 @@ bool BSP::init(uint8_t initialBrightness) {
         for (int retry = 0; retry < 3 && !_ioe1Ready; ++retry) {
             if (_ioe1.begin(&M5.In_I2C, I2CAddr::IO_EXPANDER, speed, -1, M5IOE1_INT_MODE_DISABLED) == M5IOE1_OK) {
                 _ioe1Ready = true;
+                _ioe1Frequency = speed;
                 ESP_LOGI(TAG, "M5IOE1 IO Expander initialized at %u Hz", (unsigned)speed);
                 break;
             }
@@ -225,9 +234,9 @@ bool BSP::init(uint8_t initialBrightness) {
     ledcAttachPin(Pins::BUZZER_PWM, 0);
     ledcWrite(0, 0);
 
-    // Force the PM1 status LED off: after power-on it defaults to RED and nothing in the firmware
-    // ever cleared it, so it stayed lit until the first standby cycle.
-    setLed(false, 0, 0);
+    // The PM1 red output defaults to on. MIC and radio activity use the two PWM channels.
+    if (_pm1Ready) _pm1.setLedEnLevel(false);
+    setLed(0, 0);
 
     if (!_pm1Ready) {
         // Without the PMIC the power button, battery gauge and RTC are all dead: report it instead
@@ -255,16 +264,20 @@ void BSP::setFrontlight(uint8_t brightnessPercent) {
     M5.Display.setBrightness(brightnessPercent * 255 / 100);
 }
 
-void BSP::setLed(bool red, uint8_t greenPercent, uint8_t bluePercent) {
-    if (!_ledNotificationsEnabled && (red || greenPercent > 0 || bluePercent > 0)) {
-        return;
-    }
-    if (_pm1Ready) {
-        _pm1.setLedEnLevel(red);
-    }
-    if (_ioe1Ready) {
-        _ioe1.setPwmDuty(M5IOE1_PWM_CH2, greenPercent, false, greenPercent > 0);
-        _ioe1.setPwmDuty(M5IOE1_PWM_CH1, bluePercent, false, bluePercent > 0);
+void BSP::setLed(uint16_t greenDuty, uint16_t blueDuty) {
+    if (!_ioe1Ready || (_ledGreenDuty == greenDuty && _ledBlueDuty == blueDuty)) return;
+
+    // PWM1 (blue) and PWM2 (green) are consecutive. Update both duty registers together.
+    const uint8_t pwm[] = {
+        uint8_t(blueDuty),
+        uint8_t((blueDuty >> 8) | (blueDuty > 0 ? M5IOE1_PWM_ENABLE : 0)),
+        uint8_t(greenDuty),
+        uint8_t((greenDuty >> 8) | (greenDuty > 0 ? M5IOE1_PWM_ENABLE : 0))
+    };
+    if (M5.In_I2C.writeRegister(I2CAddr::IO_EXPANDER, M5IOE1_REG_PWM1_DUTY_L,
+                                pwm, sizeof(pwm), _ioe1Frequency)) {
+        _ledGreenDuty = greenDuty;
+        _ledBlueDuty = blueDuty;
     }
 }
 
@@ -460,6 +473,7 @@ bool BSP::checkPowerButton() {
 }
 
 void BSP::powerOff(const char* label) {
+    if (!StorageManager::getInstance().unmountSd()) return;
     ESP_LOGI(TAG, "Entering Sleep / Power Off: %s", label ? label : "Power Off");
 
     // Arm the next power-wake alarm on the RX8130 before cutting the rails: the RTC /IRQ drives PM1
@@ -479,6 +493,7 @@ void BSP::powerOff(const char* label) {
 // Battery protection path: unlike the user-initiated power off this one is not optional, so it says
 // why the board is going away. The RTC keeps running on the PM1 always-on domain (~20 uA).
 void BSP::lowBatteryShutdown() {
+    if (!StorageManager::getInstance().unmountSd()) return;
     BatteryState bs = getBatteryState();
     ESP_LOGW(TAG, "Battery critically low (%d mV, %d%%): shutting down (RTC stays powered)",
              bs.voltageMv, bs.percentage);
@@ -523,15 +538,10 @@ void BSP::drawShutdownScreen(const char* title, const char* subtitle, const char
 void BSP::shutdownHardware() {
     // Turn off frontlight and LEDs
     setFrontlight(0);
-    setLed(false, 0, 0);
+    setLed(0, 0);
 
     ConnectivityService::getInstance().suspend();
     setLoRaPower(false);
-
-    // The FAT must be unmounted before the card loses power. Done unconditionally: M5Unified's
-    // Power.begin() may have powered the TF rail through its own IOE1 handle even when our probe
-    // failed (_ioe1Ready false), and the PM1 shutdown below cuts the whole 3.3 V rail.
-    StorageManager::getInstance().unmountSd();
 
     // Disable EPD 3.3V, Touch VDD and TF Card rail
     if (_ioe1Ready) {
@@ -608,6 +618,7 @@ void BSP::redrawLowPowerScreen() {
 
 void BSP::enterLowPower(PowerMode mode) {
     if (_powerMode != PowerMode::None || mode == PowerMode::None) return;
+    if (!StorageManager::getInstance().unmountSd()) return;
     const bool clock = (mode == PowerMode::Clock || mode == PowerMode::StandbyClock);
     ESP_LOGI(TAG, "Entering %s mode...",
              (mode == PowerMode::Standby) ? "Standby Listening" :
@@ -639,7 +650,7 @@ void BSP::enterLowPower(PowerMode mode) {
 
     // Turn off frontlight, buzzer, and LEDs
     setFrontlight(0);
-    setLed(false, 0, 0);
+    setLed(0, 0);
     _ledOffUntil = 0;
     ledcWrite(0, 0);
     _buzzerActive = false;
@@ -722,8 +733,7 @@ void BSP::lowPowerPeripheralsOff() {
     // BMI270 accelerometer/gyro: suspend sampling (PWR_CTRL = 0x00). We never use the IMU.
     bool imuOk = M5.In_I2C.writeRegister8(I2CAddr::IMU_BMI270, 0x7D, 0x00, I2C_FREQ_SAFE);
 
-    // SD: the FAT must be unmounted before the rail goes down
-    StorageManager::getInstance().unmountSd();
+    // enterLowPower() closed the FAT before committing to this transition.
     if (_ioe1Ready) {
         _ioe1.digitalWrite(IOEPins::TF_EN, LOW);
     }
@@ -936,14 +946,14 @@ void BSP::stopBuzzer() {
 
 void BSP::setLedRxActivity(uint16_t durationMs) {
     if (!_ledNotificationsEnabled) return;
-    setLed(false, 100, 0); // Green on M5IOE1
+    setLed(LED_MAX_DUTY, 0);
     _ledOffUntil = millis() + durationMs;
     if (_ledOffUntil == 0) _ledOffUntil = 1; // wrap-to-0 would make update() treat the LED as never expiring
 }
 
 void BSP::setLedTxActivity(uint16_t durationMs) {
     if (!_ledNotificationsEnabled) return;
-    setLed(false, 0, 100); // Blue on M5IOE1
+    setLed(0, LED_MAX_DUTY);
     _ledOffUntil = millis() + durationMs;
     if (_ledOffUntil == 0) _ledOffUntil = 1;
 }
@@ -1041,17 +1051,37 @@ void BSP::disarmRtcAlarm() {
 }
 
 void BSP::update() {
-    uint32_t now = millis();
+    const uint32_t now = millis();
     // Signed differences: "now >= deadline" misbehaves across the millis() wrap (~49 days of
     // uptime) - the buzzer/LED would fire early or stay stuck until the next wrap.
     if (_buzzerActive && (int32_t)(now - _buzzerOffUntil) >= 0) {
         _buzzerActive = false;
         ledcWrite(0, 0);
     }
-    if (_ledOffUntil > 0 && (int32_t)(now - _ledOffUntil) >= 0) {
+    const bool recording = MicRecorder::getInstance().state() == MicRecorder::State::Recording;
+    if (recording && !_recordingLedActive) _recordingLedStart = now;
+    _recordingLedActive = recording;
+
+    if (_ledOffUntil > 0) {
+        if ((int32_t)(now - _ledOffUntil) < 0) return; // RX/TX takes precedence over MIC
         _ledOffUntil = 0;
-        setLed(false, 0, 0);
     }
+    if (!recording) {
+        setLed(0, 0);
+        return;
+    }
+
+    // One and a half seconds in each direction, with a smooth turn at both ends.
+    constexpr uint32_t STEP_MS = 30;
+    constexpr uint32_t HALF_STEPS = 1500 / STEP_MS;
+    constexpr uint32_t MIN_BLUE_DUTY = LED_MAX_DUTY / 100;
+    constexpr uint32_t MAX_BLUE_DUTY = LED_MAX_DUTY * 68 / 100;
+    const uint32_t phase = ((now - _recordingLedStart) / STEP_MS) % (2 * HALF_STEPS);
+    const uint32_t ramp = phase <= HALF_STEPS ? phase : 2 * HALF_STEPS - phase;
+    const uint32_t eased = ramp * ramp * (3 * HALF_STEPS - 2 * ramp);
+    const uint16_t blue = MIN_BLUE_DUTY + (MAX_BLUE_DUTY - MIN_BLUE_DUTY) * eased /
+                                             (HALF_STEPS * HALF_STEPS * HALF_STEPS);
+    setLed(blue * 9 / 16, blue);
 }
 
 } // namespace MonoMesh

@@ -12,19 +12,6 @@ namespace MonoMesh {
 // confirmations). Every interaction repaints and flushes only the row it changed.
 class ViewSettings : public ViewBase {
 public:
-    ViewSettings() = default;
-    ~ViewSettings() override = default;
-
-    void onEnter() override;
-    void onExit() override;
-    void draw(M5GFX& gfx) override;
-    bool handleTouch(const TouchEvent& ev) override;
-    void update() override;
-    bool scrollPage(int8_t direction) override;
-    // Nav bar: tapping SET while a category page is open returns to the category list.
-    bool resetToRoot() override;
-
-private:
     enum class Page : uint8_t {
         Root = 0,
         System,
@@ -36,9 +23,25 @@ private:
         Storage,
         Wifi,
         Bluetooth,
-        Count
+        Count,
+        Firmware
     };
 
+    ViewSettings() = default;
+    ~ViewSettings() override = default;
+
+    void onEnter() override;
+    void onExit() override;
+    void draw(M5GFX& gfx) override;
+    bool handleTouch(const TouchEvent& ev) override;
+    bool hasModal() const override { return _modal != Modal::None; }
+    void update() override;
+    bool scrollPage(int8_t direction) override;
+    // Nav bar: tapping SET while a category page is open returns to the category list.
+    bool resetToRoot() override;
+    void gotoPage(Page page, int systemPage = 0);
+
+private:
     enum class Modal : uint8_t { None = 0, Select, Time, Date, Confirm, FrequencySlot, SecondaryList, SecondaryEdit };
 
     enum class SelectTarget : uint8_t {
@@ -63,7 +66,8 @@ private:
         RestoreSecondary,
         Regenerate,
         ClearChat,
-        ClearNodes
+        ClearNodes,
+        InstallFirmware
     };
 
     // ---- navigation state ----
@@ -71,6 +75,7 @@ private:
     int _systemPage = 0;
     size_t _wifiPage = 0;
     uint32_t _connectivityRevision = 0;
+    uint32_t _otaRevision = 0;
     Modal _modal = Modal::None;
 
     // ---- select modal ----
@@ -123,6 +128,7 @@ private:
     void drawStorage(M5GFX& gfx, int onlyRow = -1);
     void drawWifi(M5GFX& gfx);
     void drawBluetooth(M5GFX& gfx);
+    void drawFirmware(M5GFX& gfx);
     void drawModal(M5GFX& gfx);
     void drawSecondaryModal(M5GFX& gfx);
     bool handleSecondaryTouch(const TouchEvent& ev);
@@ -145,6 +151,7 @@ private:
     bool handleStorageTouch(const TouchEvent& ev);
     bool handleWifiTouch(const TouchEvent& ev);
     bool handleBluetoothTouch(const TouchEvent& ev);
+    bool handleFirmwareTouch(const TouchEvent& ev);
     bool moveWifiPage(int direction);
 
     void openSelect(SelectTarget target);
@@ -154,7 +161,6 @@ private:
     bool stepArrow(uint8_t button); // time/date arrow: steps the matching field, returns true if changed
 
     // ---- helpers ----
-    void gotoPage(Page page, int systemPage = 0);
     bool moveSystemPage(int direction);
     void flushContentGrayscale();
     void flushRow(const SWSettings::RowRect& r);

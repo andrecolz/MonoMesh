@@ -3,11 +3,13 @@
 #include <SPIFFS.h>
 #include <esp_partition.h>
 #include <SD_MMC.h>
+#include "mic_recorder.h"
 #include <FS.h>
 #include <ctype.h>
 #include <math.h>
 #include <esp_log.h>
 #include <sodium.h>
+#include <unistd.h>
 
 static constexpr const char* TAG = "MonoMesh-Storage";
 
@@ -17,6 +19,11 @@ namespace {
 // Hard caps for the files read back from the card: they are all tiny by design (the only unbounded
 // one is messages.csv, handled with a rolling window) and a corrupted/hand-crafted file must not be
 // able to make the firmware allocate for minutes or walk gigabytes.
+// Bump the key when the SettingsConfig disk layout changes. The legacy keys
+// remain readable for migration and are never invalidated by a new save.
+constexpr char settingsKey[] = "settings_v1";
+constexpr char messagesCsv[] = "/monomesh/messages.csv";
+constexpr char messagesPath[] = "/sdcard/monomesh/messages.csv";
 constexpr size_t MAX_SETTINGS_JSON_BYTES = 4 * 1024;
 constexpr size_t MAX_ALARMS_FILE_BYTES = 16 * 1024;
 constexpr size_t MAX_NODES_CSV_BYTES = 1024 * 1024;
@@ -28,13 +35,13 @@ constexpr size_t MAX_RESTORED_CHAT_MESSAGES = 128;
 // Stream::readStringUntil() has no length cap: a file/line without newlines makes the String grow
 // until the heap is exhausted (or the watchdogs fire). Read at most maxLen chars, drain the rest of
 // an over-long line so the scan can continue, and report the line as invalid.
-bool readLineBounded(File& f, String& out, size_t maxLen) {
+bool readLineBounded(File& f, String& out, size_t maxLen, bool requireNewline = false) {
     out = "";
     bool overflow = false;
     while (f.available()) {
         const int c = f.read();
         if (c < 0) break;
-        if (c == '\n') break;
+        if (c == '\n') return !overflow;
         if (c == '\r') continue;
         if (out.length() >= maxLen) {
             overflow = true;
@@ -42,7 +49,7 @@ bool readLineBounded(File& f, String& out, size_t maxLen) {
         }
         out += (char)c;
     }
-    return !overflow;
+    return !requireNewline && !overflow;
 }
 
 // Strict hex decode. sscanf("%02x") silently yields 0 for any non-hex char, so a corrupt CSV row
@@ -140,16 +147,73 @@ constexpr char standbyChatDir[] = "/standby-";
 constexpr char standbyAcks[] = "/standby-acks.log";
 constexpr char sdAcks[] = "/monomesh/acks.log";
 
-bool appendAck(fs::FS& fs, const char* path, uint32_t id, uint32_t peer) {
+// Early stdio writes can succeed even when a later flush fails. Only confirm
+// persistence after both the stdio and filesystem buffers have been synced.
+bool syncFile(FILE* file) {
+    return fflush(file) == 0 && fsync(fileno(file)) == 0;
+}
+
+// Chat records are at most 383 bytes. Discard an unfinished tail before any
+// append so the next row cannot become part of it.
+bool repairChatTail(FILE* file, long& size) {
+    if (fseek(file, 0, SEEK_END) != 0 || (size = ftell(file)) < 0) return false;
+    if (size == 0) return true;
+    if (fseek(file, -1, SEEK_END) != 0) return false;
+    const int last = fgetc(file);
+    if (last == '\n') return fseek(file, 0, SEEK_END) == 0;
+    if (last == EOF) return false;
+    char tail[512];
+    const long count = size < (long)sizeof(tail) ? size : (long)sizeof(tail);
+    const long start = size - count;
+    if (fseek(file, start, SEEK_SET) != 0 ||
+        fread(tail, 1, count, file) != (size_t)count) return false;
+    long kept = count;
+    while (kept > 0 && tail[kept - 1] != '\n') --kept;
+    if (kept == 0 && start != 0) return false;
+    if (kept != count) {
+        size = start + kept;
+        // Reposition first to discard stdio's read buffer before truncating.
+        if (fseek(file, size, SEEK_SET) != 0 || ftruncate(fileno(file), size) != 0) return false;
+    }
+    return fseek(file, 0, SEEK_END) == 0;
+}
+
+struct LearnedChannel {
+    uint8_t hash;
+    uint8_t length;
+    uint16_t hits;
+    uint8_t key[32];
+};
+
+void loadLearnedChannel(Preferences& pref, SettingsConfig& cfg) {
+    LearnedChannel learned = {};
+    if (pref.isKey("learned_v1") &&
+        pref.getBytes("learned_v1", &learned, sizeof(learned)) == sizeof(learned)) {
+        cfg.learnedChanValid = learned.length != 0;
+        cfg.learnedChanHash = learned.hash;
+        cfg.learnedChanKeyLen = learned.length;
+        cfg.learnedChanHits = learned.hits;
+        memcpy(cfg.learnedChanKey, learned.key, sizeof(learned.key));
+    }
+    sodium_memzero(&learned, sizeof(learned));
+}
+
+bool readSettingsSnapshot(Preferences& pref, SettingsConfig& cfg) {
+    if (!pref.isKey(settingsKey) || pref.getBytesLength(settingsKey) != sizeof(cfg)) return false;
+    return pref.getBytes(settingsKey, &cfg, sizeof(cfg)) == sizeof(cfg);
+}
+
+bool appendAck(bool onSd, uint32_t id, uint32_t peer) {
     char row[36];
     // A leading newline isolates a partially written final record.
     const int size = snprintf(row, sizeof(row), "\nA,%08lx,%08lx!\n",
                               (unsigned long)id, (unsigned long)peer);
-    File file = fs.open(path, FILE_APPEND);
+    FILE* file = fopen(onSd ? "/sdcard/monomesh/acks.log" : "/spiffs/standby-acks.log", "ab");
     if (!file) return false;
-    const bool complete = file.write(reinterpret_cast<const uint8_t*>(row), size) == (size_t)size;
-    file.flush();
-    return complete;
+    const bool saved = fwrite(row, 1, size, file) == (size_t)size &&
+                       (onSd ? syncFile(file) : fflush(file) == 0);
+    // The SPIFFS VFS has no fsync callback. Close flushes its file cache.
+    return fclose(file) == 0 && saved;
 }
 
 bool parseAck(const String& line, uint32_t& id, uint32_t& peer) {
@@ -195,13 +259,11 @@ bool persistStandbyMessage(const SavedMessage& message) {
     char path[40];
     standbyMessagePath(path, message);
     if (SPIFFS.exists(path)) return true;
-    File temp = SPIFFS.open("/standby.tmp", FILE_WRITE);
+    FILE* temp = fopen("/spiffs/standby.tmp", "wb");
     if (!temp) return false;
-    const bool complete = temp.write(reinterpret_cast<const uint8_t*>(&message),
-                                     sizeof(message)) == sizeof(message);
-    temp.flush();
-    temp.close();
-    if (complete && SPIFFS.rename("/standby.tmp", path)) return true;
+    const bool saved = fwrite(&message, 1, sizeof(message), temp) == sizeof(message) && fflush(temp) == 0;
+    const bool closed = fclose(temp) == 0;
+    if (saved && closed && SPIFFS.rename("/standby.tmp", path)) return true;
     SPIFFS.remove("/standby.tmp");
     return false;
 }
@@ -261,43 +323,10 @@ bool StorageManager::init() {
         ESP_LOGW(TAG, "Standby flash journal unavailable; using NVS ring");
     }
 
-    // SavedMessage grew (text 160 -> 224 B) so blobs written by older builds cannot be read back:
-    // drop the old ring once instead of leaving a size mismatch and "wrong length" errors behind.
-    if (_pref.getUChar("msgVer", 1) < 2) {
-        const uint32_t legacyCnt = _pref.getUInt("m_cnt", 0);
-        for (uint32_t i = 0; i < 24; ++i) {
-            char k[16];
-            snprintf(k, sizeof(k), "msg_%u", (unsigned)i);
-            _pref.remove(k);
-        }
-        _pref.putUInt("m_head", 0);
-        _pref.putUInt("m_cnt", 0);
-        _pref.putUChar("msgVer", 2);
-        if (legacyCnt > 0) {
-            ESP_LOGW(TAG, "Dropped %u message(s) from the old NVS ring (record layout changed)",
-                     (unsigned)(legacyCnt > 24 ? 24 : legacyCnt));
-        }
-    }
+    // Older firmware clears the ring when this marker is absent.
+    if (_pref.getUChar("msgVer", 1) < 2) _pref.putUChar("msgVer", 2);
 
-    initSdCard();
-    if (_sdMounted) {
-        // Promote/clean the *.tmp files left by interrupted atomic swaps before anything reads them.
-        recoverTempFile("/monomesh/config.json.tmp", "/monomesh/config.json", MAX_SETTINGS_JSON_BYTES);
-        recoverTempFile("/monomesh/nodes.csv.tmp", "/monomesh/nodes.csv", MAX_NODES_CSV_BYTES);
-        recoverTempFile("/monomesh/alarms.tmp", "/monomesh/alarms.txt", MAX_ALARMS_FILE_BYTES);
-        recoverTempFile("/monomesh/messages.tmp", "/monomesh/messages.csv", MAX_CHAT_REWRITE_BYTES);
-    }
-    // History cleared while no card was in: apply it now that the FAT is back (see clearChatHistory)
-    if (_sdMounted && _pref.getBool("chatClrPend", false)) {
-        SD_MMC.remove("/monomesh/messages.csv");
-        SD_MMC.remove("/monomesh/messages.txt");
-        SD_MMC.remove("/monomesh/messages.tmp");
-        SD_MMC.remove("/monomesh/acks.log");
-        _pref.putBool("chatClrPend", false);
-    }
-    // Messages received while the card was unmounted (standby) only exist in the NVS ring: write
-    // them into the CSV now, before loadChatMessages() prefers the CSV and hides them.
-    flushNvsMessagesToSd();
+    remountSd();
 
     return true;
 }
@@ -313,7 +342,8 @@ bool StorageManager::initSdCard() {
     ioe1.setPullMode(IOEPins::TF_DET, M5IOE1_PULL_UP);
 
     int detVal = ioe1.digitalRead(IOEPins::TF_DET);
-    if (detVal != 0) {
+    if (detVal != LOW) {
+        if (detVal == HIGH) ioe1.digitalWrite(IOEPins::TF_EN, LOW);
         ESP_LOGI(TAG, "MicroSD slot empty (TF_DET HIGH)");
         SD_MMC.end();   // no-op when never mounted; releases the driver if the card was pulled hot
         _sdMounted = false;
@@ -349,6 +379,7 @@ bool StorageManager::initSdCard() {
     }
 
     _sdMounted = true;
+    ++_sdMountGeneration;
     _sdTotalBytes = SD_MMC.totalBytes();
     const uint64_t used = SD_MMC.usedBytes();
     _sdFreeBytes = (used <= _sdTotalBytes) ? (_sdTotalBytes - used) : 0;   // FAT readback can race
@@ -411,23 +442,55 @@ void StorageManager::recoverTempFile(const char* tmpPath, const char* finalPath,
     }
 }
 
-bool StorageManager::unmountSd() {
+void StorageManager::updateSdCard() {
+    const uint32_t now = millis();
+    if (now - _sdPollAt < 250) return;
+    _sdPollAt = now;
+
+    const int level = BSP::getInstance().getIOE1().digitalRead(IOEPins::TF_DET);
+    if (level < 0) {
+        _sdDetectSample = -1;
+        return;
+    }
+    const bool stable = level == _sdDetectSample;
+    _sdDetectSample = level;
+    // Stop using a removed card as soon as TF_DET reports it. Debounce only
+    // insertion so a bouncing contact cannot start an expensive mount.
+    if (level != LOW && _sdMounted && !_sdDetachPending) {
+        _sdDetachPending = true;
+        ++_sdMountGeneration;
+    }
+    if (_sdDetachPending) {
+        if (!unmountSd(0)) return;
+        BSP::getInstance().getIOE1().digitalWrite(IOEPins::TF_EN, LOW);
+    }
+    if (level == LOW && stable && !_sdMounted && (int32_t)(now - _sdMountRetryAt) >= 0) {
+        remountSd();
+    }
+}
+
+bool StorageManager::unmountSd(uint32_t timeoutMs) {
     if (!_sdMounted) return true;
-    // Whoever holds an open handle (the map container) must let go first: after
-    // SD_MMC.end() the FATFS object is gone and the handle would dangle.
+    if (!MicRecorder::getInstance().stopAndWait(timeoutMs)) {
+        if (timeoutMs != 0) ESP_LOGW(TAG, "Waiting for MIC to close the SD file; power transition cancelled");
+        return false;
+    }
     if (_sdReleaseHook) _sdReleaseHook(_sdReleaseArg);
     SD_MMC.end();
     _sdMounted = false;
+    _sdDetachPending = false;
     _sdTotalBytes = 0;
     _sdFreeBytes = 0;
-    ESP_LOGI(TAG, "MicroSD unmounted (standby)");
+    ++_sdMountGeneration;
+    ESP_LOGI(TAG, "MicroSD unmounted");
     return true;
 }
 
 bool StorageManager::remountSd() {
-    if (_sdMounted) return true;
-    ESP_LOGI(TAG, "Remounting MicroSD after standby...");
+    if (_sdMounted) return isSdMounted();
+    _sdMountRetryAt = millis() + 5000;
     if (!initSdCard()) return false;
+    MicRecorder::getInstance().recover();
     // Same temp-file recovery as init(): a card pulled during a write can leave a .tmp behind.
     recoverTempFile("/monomesh/config.json.tmp", "/monomesh/config.json", MAX_SETTINGS_JSON_BYTES);
     recoverTempFile("/monomesh/nodes.csv.tmp", "/monomesh/nodes.csv", MAX_NODES_CSV_BYTES);
@@ -458,7 +521,10 @@ bool StorageManager::remountSd() {
 uint8_t StorageManager::getQuickFrontlight() {
     Preferences p;
     if (p.begin("monomesh", true)) {
-        uint8_t fl = p.getUChar("frontlight", 30);
+        SettingsConfig snapshot = {};
+        const uint8_t fl = readSettingsSnapshot(p, snapshot)
+            ? (uint8_t)std::min<int>(snapshot.frontlight, 100) : p.getUChar("frontlight", 30);
+        sodium_memzero(&snapshot, sizeof(snapshot));
         p.end();
         return fl;
     }
@@ -521,8 +587,12 @@ bool StorageManager::savePkiKeyPair(const uint8_t pubKey[32], const uint8_t priv
 }
 
 bool StorageManager::loadSettings(SettingsConfig& cfg) {
-    // The key must exist AND be true: saveSettings() clears it before rewriting the block, so a
-    // partial write (NVS full) is not loaded as valid on the next boot.
+    if (readSettingsSnapshot(_pref, cfg)) {
+        loadLearnedChannel(_pref, cfg);
+        sanitizeSettings(cfg);
+        return true;
+    }
+    // Read the per-field layout written by earlier firmware.
     if (_pref.isKey("cfg_init") && _pref.getBool("cfg_init", false)) {
         String lName = _pref.getString("longName", cfg.longName);
         String sName = _pref.getString("shortName", cfg.shortName);
@@ -543,7 +613,9 @@ bool StorageManager::loadSettings(SettingsConfig& cfg) {
         cfg.clockLandscape = _pref.getBool("clockLand", true);
         cfg.clockFlip180 = _pref.getBool("clockFlip", false);
         cfg.mapDarkTheme = _pref.getBool("mapDark", false);
-        cfg.showStatusBar = _pref.getBool("showStatusBar", true);
+        cfg.showStatusBar = _pref.getBool("showStatusBar", cfg.showStatusBar);
+        cfg.showNavBar = _pref.getBool("showNavBar", cfg.showNavBar);
+        cfg.showDrawerHandle = _pref.getBool("drawerHandle", cfg.showDrawerHandle);
 
         cfg.nodeRole = _pref.getUChar("nodeRole", 0);
         cfg.nodeInfoIntervalSec = _pref.getUInt("niIntSec", 10800);
@@ -618,9 +690,10 @@ bool StorageManager::loadSettings(SettingsConfig& cfg) {
         cfg.meshTimeSync = _pref.getBool("meshTsync", true);
 
         // Clamp every field read back from a possibly corrupt NVS partition.
+        loadLearnedChannel(_pref, cfg);
         sanitizeSettings(cfg);
 
-        ESP_LOGI(TAG, "Loaded settings from NVS (Node: %s / %s, Freq: %.3f MHz, Pwr: %d dBm, FL: %u%%, PwrBtn: %u, Clock: %s%s, Role: %u, Led: %d, Vol: %u, Duty: %u%%, RBC: %u)",
+        ESP_LOGI(TAG, "Loaded legacy settings from NVS (Node: %s / %s, Freq: %.3f MHz, Pwr: %d dBm, FL: %u%%, PwrBtn: %u, Clock: %s%s, Role: %u, Led: %d, Vol: %u, Duty: %u%%, RBC: %u)",
                  cfg.shortName, cfg.longName, cfg.frequency, cfg.txPower, cfg.frontlight, cfg.powerBtnAction,
                  cfg.clockLandscape ? "landscape" : "portrait", cfg.clockFlip180 ? " 180" : "", cfg.nodeRole,
                  cfg.ledNotifications ? 1 : 0, cfg.buzzerVolume, (unsigned)cfg.dutyCyclePct,
@@ -630,12 +703,16 @@ bool StorageManager::loadSettings(SettingsConfig& cfg) {
 
     ESP_LOGI(TAG, "No NVS settings found, using defaults");
     // NVS lost the settings: try the mirror we keep on the SD card before falling back to defaults
-    if (loadSettingsFromConfigJson(cfg)) {
+    SettingsConfig restored = cfg;
+    if (loadSettingsFromConfigJson(restored)) {
         ESP_LOGW(TAG, "Recovered settings from /monomesh/config.json (NVS was empty)");
+        cfg = restored;
+        sodium_memzero(&restored, sizeof(restored));
         saveSettings(cfg); // re-seed NVS so the next boot is normal again
         return true;
     }
-    ESP_LOGI(TAG, "No settings on the SD either, using built-in defaults");
+    sodium_memzero(&restored, sizeof(restored));
+    ESP_LOGI(TAG, "No usable settings on SD, using built-in defaults");
     return false;
 }
 
@@ -669,7 +746,7 @@ bool StorageManager::loadSecondaryChannelBackup(std::vector<ChannelConfig>& chan
 
 bool StorageManager::loadSettingsFromConfigJson(SettingsConfig& cfg, bool* secondaryComplete) {
     if (secondaryComplete) *secondaryComplete = false;
-    if (!_sdMounted || !SD_MMC.exists("/monomesh/config.json")) return false;
+    if (!isSdMounted() || !SD_MMC.exists("/monomesh/config.json")) return false;
 
     File f = SD_MMC.open("/monomesh/config.json", FILE_READ);
     if (!f) return false;
@@ -752,6 +829,10 @@ bool StorageManager::loadSettingsFromConfigJson(SettingsConfig& cfg, bool* secon
             cfg.mapDarkTheme = (v == "true");
         } else if (jsonLineValue(line, "showStatusBar", v)) {
             if (v == "true" || v == "false") cfg.showStatusBar = (v == "true");
+        } else if (jsonLineValue(line, "showNavBar", v)) {
+            if (v == "true" || v == "false") cfg.showNavBar = (v == "true");
+        } else if (jsonLineValue(line, "showDrawerHandle", v)) {
+            if (v == "true" || v == "false") cfg.showDrawerHandle = (v == "true");
         } else if (jsonLineValue(line, "nodeRole", v)) {
             cfg.nodeRole = (uint8_t)v.toInt();
         } else if (jsonLineValue(line, "antiGhostThreshold", v)) {
@@ -799,7 +880,7 @@ bool StorageManager::loadSettingsFromConfigJson(SettingsConfig& cfg, bool* secon
     const bool complete = closed && expectedChannels >= 0 && cfg.secondaryChannelCount == expectedChannels;
     if (secondaryComplete) *secondaryComplete = complete;
     if (!complete) cfg.secondaryChannelCount = 0;
-    return gotIdentity;
+    return gotIdentity && closed;
 }
 
 // ---------------------------------------------------------------- alarms
@@ -827,7 +908,7 @@ bool alarmRecordValid(const AlarmRecord& a) {
 } // namespace
 
 bool StorageManager::saveAlarmsFile(const std::vector<AlarmRecord>& alarms) {
-    if (!_sdMounted) return false;
+    if (!isSdMounted()) return false;
     // Write to a temp file and swap it in: FILE_WRITE truncates alarms.txt immediately, so a power
     // cut or a full card in the middle of the write used to leave a header-only file, which the boot
     // path then copied over the (still good) NVS mirror - losing the alarms on both media.
@@ -886,7 +967,7 @@ bool StorageManager::saveAlarmsFile(const std::vector<AlarmRecord>& alarms) {
 }
 
 bool StorageManager::loadAlarmsFile(std::vector<AlarmRecord>& alarms) {
-    if (!_sdMounted || !SD_MMC.exists("/monomesh/alarms.txt")) return false;
+    if (!isSdMounted() || !SD_MMC.exists("/monomesh/alarms.txt")) return false;
     File f = SD_MMC.open("/monomesh/alarms.txt", FILE_READ);
     if (!f) return false;
     if (f.size() > MAX_ALARMS_FILE_BYTES) {
@@ -1006,7 +1087,7 @@ bool StorageManager::saveAlarms(const std::vector<AlarmRecord>& alarms) {
     if (!wroteNvs) return false;
     _alarmsFileCache = alarms;
     _alarmsFileDirty = true;
-    if (_sdMounted && saveAlarmsFile(alarms)) {
+    if (isSdMounted() && saveAlarmsFile(alarms)) {
         _alarmsFileDirty = false;
         _pref.putBool("alarmDirty", false);
     }
@@ -1018,13 +1099,13 @@ bool StorageManager::loadAlarms(std::vector<AlarmRecord>& alarms) {
     if (_pref.getBool("alarmDirty", false) && loadAlarmsNvs(alarms)) {
         _alarmsFileCache = alarms;
         _alarmsFileDirty = true;
-        if (_sdMounted && saveAlarmsFile(alarms)) {
+        if (isSdMounted() && saveAlarmsFile(alarms)) {
             _alarmsFileDirty = false;
             _pref.putBool("alarmDirty", false);
         }
         return true;
     }
-    if (_sdMounted && loadAlarmsFile(alarms)) {
+    if (isSdMounted() && loadAlarmsFile(alarms)) {
         saveAlarmsNvs(alarms);
         return true;
     }
@@ -1032,130 +1113,65 @@ bool StorageManager::loadAlarms(std::vector<AlarmRecord>& alarms) {
 }
 
 bool StorageManager::saveSettings(const SettingsConfig& cfg) {
-    // Every write is checked: the block is marked valid again only if all of them succeeded.
-    bool ok = true;
-    auto chk = [&ok](bool success) { if (!success) ok = false; };
-
-    // Invalidate the block before touching anything: if a write fails below (NVS full) the next boot
-    // must not read a half-new/half-old configuration just because cfg_init was left true by the
-    // previous save.
-    chk(_pref.putBool("cfg_init", false) == 1);
-
-    chk(_pref.putString("longName", cfg.longName) != 0 || cfg.longName[0] == '\0');
-    chk(_pref.putString("shortName", cfg.shortName) != 0 || cfg.shortName[0] == '\0');
-    chk(_pref.putFloat("freq", cfg.frequency) == 4);
-    chk(_pref.putUChar("rfRegion", static_cast<uint8_t>(cfg.radioRegion)) == 1);
-    chk(_pref.putUShort("rfSlot", cfg.frequencySlot) == 2);
-    chk(_pref.putChar("txPower", cfg.txPower) == 1);
-    chk(_pref.putUChar("preset", cfg.modemPreset) == 1);
-    chk(_pref.putUChar("hopLimit", cfg.hopLimit) == 1);
-    chk(_pref.putUChar("frontlight", cfg.frontlight) == 1);
-    chk(_pref.putUChar("pwrBtnAct", cfg.powerBtnAction) == 1);
-    chk(_pref.putUShort("antiGhost", cfg.antiGhostThreshold) == 2);
-    chk(_pref.putBool("clockLand", cfg.clockLandscape) == 1);
-    chk(_pref.putBool("clockFlip", cfg.clockFlip180) == 1);
-    chk(_pref.putBool("mapDark", cfg.mapDarkTheme) == 1);
-    chk(_pref.putBool("showStatusBar", cfg.showStatusBar) == 1);
-
-    chk(_pref.putUChar("nodeRole", cfg.nodeRole) == 1);
-    chk(_pref.putUInt("niIntSec", cfg.nodeInfoIntervalSec) == 4);
-    chk(_pref.putUInt("telIntSec", cfg.telemetryIntervalSec) == 4);
-    chk(_pref.putUInt("nbIntSec", cfg.neighborInfoIntervalSec) == 4);
-    chk(_pref.putUChar("dutyPct", cfg.dutyCyclePct) == 1);
-    chk(_pref.putUChar("rbcMode", cfg.rebroadcastMode) == 1);
-    chk(_pref.putUChar("buzMode", cfg.buzzerMode) == 1);
-    chk(_pref.putBool("pkiEn", cfg.pkiEnabled) == 1);
-    chk(_pref.putBool("gpsEn", cfg.gpsEnabled) == 1);
-    chk(_pref.putChar("tzOff", cfg.timezoneOffset) == 1);
-    chk(_pref.putUChar("secChCnt", cfg.secondaryChannelCount) == 1);
-    chk(_pref.putUChar("chVer", 2) == 1);
-    for (uint8_t i = 0; i < cfg.secondaryChannelCount && i < 7; ++i) {
-        char k[16];
-        snprintf(k, sizeof(k), "ch_%u", (unsigned)i);
-        chk(_pref.putBytes(k, &cfg.secondaryChannels[i], sizeof(ChannelConfig)) == sizeof(ChannelConfig));
+    SettingsConfig previous = {};
+    const bool unchanged = readSettingsSnapshot(_pref, previous) &&
+                           memcmp(&previous, &cfg, sizeof(cfg)) == 0;
+    sodium_memzero(&previous, sizeof(previous));
+    // NVS replaces one blob as a unit and retains the old value during the write.
+    if (!unchanged && _pref.putBytes(settingsKey, &cfg, sizeof(cfg)) != sizeof(cfg)) {
+        ESP_LOGE(TAG, "Could not commit settings to NVS");
+        return false;
     }
 
-    // Primary channel (Ch 0). putString returns strlen(): an intentionally empty channel name is a
-    // valid write and must not mark the whole block as failed.
-    chk(_pref.putString("ch0Name", cfg.primaryChannelName) != 0 || cfg.primaryChannelName[0] == '\0');
-    chk(_pref.putUChar("ch0PskLen", cfg.primaryPskLen) == 1);
-    if (cfg.primaryPskLen > 0) {
-        chk(_pref.putBytes("ch0Psk", cfg.primaryPsk, cfg.primaryPskLen) == cfg.primaryPskLen);
-    }
-    chk(_pref.putUInt("idSalt", cfg.nodeIdSalt) == 4);
-    chk(_pref.putUInt("posIntSec", cfg.positionIntervalSec) == 4);
-    chk(_pref.putBool("ledNotif", cfg.ledNotifications) == 1);
-    chk(_pref.putUChar("buzVol", cfg.buzzerVolume) == 1);
-
-    chk(_pref.putBool("lcValid", cfg.learnedChanValid) == 1);
-    chk(_pref.putUChar("lcHash", cfg.learnedChanHash) == 1);
-    chk(_pref.putUChar("lcKeyLen", cfg.learnedChanKeyLen) == 1);
-    if (cfg.learnedChanKeyLen > 0) {
-        chk(_pref.putBytes("lcKey", cfg.learnedChanKey, cfg.learnedChanKeyLen) == cfg.learnedChanKeyLen);
-    }
-    chk(_pref.putUShort("lcHits", cfg.learnedChanHits) == 2);
-    chk(_pref.putBool("meshTsync", cfg.meshTimeSync) == 1);
-
-    // Valid only if every single write above succeeded: otherwise the block stays invalid and the
-    // boot path falls back to config.json / defaults instead of mixing new and old fields.
-    if (ok) {
-        chk(_pref.putBool("cfg_init", true) == 1);
-    } else {
-        ESP_LOGE(TAG, "Settings NVS write incomplete: cfg_init left false (the block will not be loaded)");
-    }
-
-    ESP_LOGI(TAG, "Saved settings to NVS (%u free entries left)", (unsigned)_pref.freeEntries());
-
-    if (_sdMounted) {
-        // Same tmp + rename swap as the other state files: this JSON is the NVS recovery source, a
-        // truncated copy would restore a half-written configuration at the next boot. Every write is
-        // counted and the swap only happens when the whole file made it to the card.
-        File f = SD_MMC.open("/monomesh/config.json.tmp", FILE_WRITE);
-        if (f) {
+    if (!unchanged) _settingsMirrorGeneration = 0;
+    if (isSdMounted() && _settingsMirrorGeneration != _sdMountGeneration) {
+        // Publish the recovery copy only once the temporary file is durable.
+        FILE* file = fopen("/sdcard/monomesh/config.json.tmp", "wb");
+        if (file) {
             char jsonLong[48], jsonShort[16], jsonChName[24];
             sanitizeJsonString(cfg.longName, jsonLong, sizeof(jsonLong));
             sanitizeJsonString(cfg.shortName, jsonShort, sizeof(jsonShort));
             sanitizeJsonString(cfg.primaryChannelName, jsonChName, sizeof(jsonChName));
-            size_t expected = 0;
             bool jsonOk = true;
-            auto jput = [&](size_t n) {
-                expected += n;
-                if (n == 0) jsonOk = false;
+            const auto checked = [&](int written) {
+                if (written < 0) jsonOk = false;
             };
-            jput(f.printf("{\n"));
-            jput(f.printf("  \"longName\": \"%s\",\n", jsonLong));
-            jput(f.printf("  \"shortName\": \"%s\",\n", jsonShort));
-            jput(f.printf("  \"frequency\": %.4f,\n", cfg.frequency));
-            jput(f.printf("  \"radioRegion\": %u,\n", (unsigned)cfg.radioRegion));
-            jput(f.printf("  \"frequencySlot\": %u,\n", (unsigned)cfg.frequencySlot));
-            jput(f.printf("  \"txPower\": %d,\n", cfg.txPower));
-            jput(f.printf("  \"modemPreset\": %u,\n", cfg.modemPreset));
-            jput(f.printf("  \"hopLimit\": %u,\n", cfg.hopLimit));
-            jput(f.printf("  \"frontlight\": %u,\n", cfg.frontlight));
-            jput(f.printf("  \"powerBtnAction\": %u,\n", cfg.powerBtnAction));
-            jput(f.printf("  \"antiGhostThreshold\": %u,\n", cfg.antiGhostThreshold));
-            jput(f.printf("  \"clockLandscape\": %s,\n", cfg.clockLandscape ? "true" : "false"));
-            jput(f.printf("  \"clockFlip180\": %s,\n", cfg.clockFlip180 ? "true" : "false"));
-            jput(f.printf("  \"mapDarkTheme\": %s,\n", cfg.mapDarkTheme ? "true" : "false"));
-            jput(f.printf("  \"showStatusBar\": %s,\n", cfg.showStatusBar ? "true" : "false"));
-            jput(f.printf("  \"nodeRole\": %u,\n", cfg.nodeRole));
-            jput(f.printf("  \"nodeInfoIntervalSec\": %u,\n", (unsigned)cfg.nodeInfoIntervalSec));
-            jput(f.printf("  \"telemetryIntervalSec\": %u,\n", (unsigned)cfg.telemetryIntervalSec));
-            jput(f.printf("  \"positionIntervalSec\": %u,\n", (unsigned)cfg.positionIntervalSec));
-            jput(f.printf("  \"neighborInfoIntervalSec\": %u,\n", (unsigned)cfg.neighborInfoIntervalSec));
-            jput(f.printf("  \"dutyCyclePct\": %u,\n", (unsigned)cfg.dutyCyclePct));
-            jput(f.printf("  \"rebroadcastMode\": %u,\n", (unsigned)cfg.rebroadcastMode));
-            jput(f.printf("  \"buzzerMode\": %u,\n", (unsigned)cfg.buzzerMode));
-            jput(f.printf("  \"pkiEnabled\": %s,\n", cfg.pkiEnabled ? "true" : "false"));
-            jput(f.printf("  \"gpsEnabled\": %s,\n", cfg.gpsEnabled ? "true" : "false"));
-            jput(f.printf("  \"timezoneOffset\": %d,\n", (int)cfg.timezoneOffset));
+            checked(fprintf(file, "{\n"));
+            checked(fprintf(file, "  \"longName\": \"%s\",\n", jsonLong));
+            checked(fprintf(file, "  \"shortName\": \"%s\",\n", jsonShort));
+            checked(fprintf(file, "  \"frequency\": %.4f,\n", cfg.frequency));
+            checked(fprintf(file, "  \"radioRegion\": %u,\n", (unsigned)cfg.radioRegion));
+            checked(fprintf(file, "  \"frequencySlot\": %u,\n", (unsigned)cfg.frequencySlot));
+            checked(fprintf(file, "  \"txPower\": %d,\n", cfg.txPower));
+            checked(fprintf(file, "  \"modemPreset\": %u,\n", cfg.modemPreset));
+            checked(fprintf(file, "  \"hopLimit\": %u,\n", cfg.hopLimit));
+            checked(fprintf(file, "  \"frontlight\": %u,\n", cfg.frontlight));
+            checked(fprintf(file, "  \"powerBtnAction\": %u,\n", cfg.powerBtnAction));
+            checked(fprintf(file, "  \"antiGhostThreshold\": %u,\n", cfg.antiGhostThreshold));
+            checked(fprintf(file, "  \"clockLandscape\": %s,\n", cfg.clockLandscape ? "true" : "false"));
+            checked(fprintf(file, "  \"clockFlip180\": %s,\n", cfg.clockFlip180 ? "true" : "false"));
+            checked(fprintf(file, "  \"mapDarkTheme\": %s,\n", cfg.mapDarkTheme ? "true" : "false"));
+            checked(fprintf(file, "  \"showStatusBar\": %s,\n", cfg.showStatusBar ? "true" : "false"));
+            checked(fprintf(file, "  \"showNavBar\": %s,\n", cfg.showNavBar ? "true" : "false"));
+            checked(fprintf(file, "  \"showDrawerHandle\": %s,\n", cfg.showDrawerHandle ? "true" : "false"));
+            checked(fprintf(file, "  \"nodeRole\": %u,\n", cfg.nodeRole));
+            checked(fprintf(file, "  \"nodeInfoIntervalSec\": %u,\n", (unsigned)cfg.nodeInfoIntervalSec));
+            checked(fprintf(file, "  \"telemetryIntervalSec\": %u,\n", (unsigned)cfg.telemetryIntervalSec));
+            checked(fprintf(file, "  \"positionIntervalSec\": %u,\n", (unsigned)cfg.positionIntervalSec));
+            checked(fprintf(file, "  \"neighborInfoIntervalSec\": %u,\n", (unsigned)cfg.neighborInfoIntervalSec));
+            checked(fprintf(file, "  \"dutyCyclePct\": %u,\n", (unsigned)cfg.dutyCyclePct));
+            checked(fprintf(file, "  \"rebroadcastMode\": %u,\n", (unsigned)cfg.rebroadcastMode));
+            checked(fprintf(file, "  \"buzzerMode\": %u,\n", (unsigned)cfg.buzzerMode));
+            checked(fprintf(file, "  \"pkiEnabled\": %s,\n", cfg.pkiEnabled ? "true" : "false"));
+            checked(fprintf(file, "  \"gpsEnabled\": %s,\n", cfg.gpsEnabled ? "true" : "false"));
+            checked(fprintf(file, "  \"timezoneOffset\": %d,\n", (int)cfg.timezoneOffset));
             // Channel identity too, so a recovery from this file restores the full configuration
-            jput(f.printf("  \"primaryChannelName\": \"%s\",\n", jsonChName));
+            checked(fprintf(file, "  \"primaryChannelName\": \"%s\",\n", jsonChName));
             char pskHex[65] = {0};
             for (uint8_t i = 0; i < cfg.primaryPskLen && i < 32; ++i) {
                 snprintf(pskHex + (i * 2), 3, "%02x", cfg.primaryPsk[i]);
             }
-            jput(f.printf("  \"secondaryChannelCount\": %u,\n", (unsigned)cfg.secondaryChannelCount));
+            checked(fprintf(file, "  \"secondaryChannelCount\": %u,\n", (unsigned)cfg.secondaryChannelCount));
             for (size_t i = 0; i < cfg.secondaryChannelCount && i < 7; ++i) {
                 const auto& channel = cfg.secondaryChannels[i];
                 char nameHex[31] = {}, keyHex[65] = {};
@@ -1163,23 +1179,22 @@ bool StorageManager::saveSettings(const SettingsConfig& cfg) {
                     snprintf(nameHex + n * 2, 3, "%02x", (unsigned)(uint8_t)channel.name[n]);
                 for (size_t n = 0; n < channel.pskLen && n < 32; ++n)
                     snprintf(keyHex + n * 2, 3, "%02x", (unsigned)channel.psk[n]);
-                jput(f.printf("  \"secondaryChannel%u\": \"%u:%s:%s\",\n",
+                checked(fprintf(file, "  \"secondaryChannel%u\": \"%u:%s:%s\",\n",
                               (unsigned)i, channel.enabled ? 1u : 0u, nameHex, keyHex));
                 sodium_memzero(keyHex, sizeof(keyHex));
             }
-            jput(f.printf("  \"primaryPskHex\": \"%s\"\n", pskHex));
-            jput(f.printf("}\n"));
-            f.flush(); // see saveAlarmsFile(): the FAT entry is stale until the buffer is synced
-            const size_t actual = f.size();
-            f.close();
-            sodium_memzero(pskHex, sizeof(pskHex));   // hex of the channel key: wipe the temp copy
-            if (!jsonOk || actual < expected) {
-                ESP_LOGE(TAG, "config.json write incomplete (%u/%u B): keeping the previous file",
-                         (unsigned)actual, (unsigned)expected);
+            checked(fprintf(file, "  \"primaryPskHex\": \"%s\"\n", pskHex));
+            checked(fprintf(file, "}\n"));
+            const bool synced = jsonOk && syncFile(file);
+            const bool closed = fclose(file) == 0;
+            sodium_memzero(pskHex, sizeof(pskHex));
+            if (!synced || !closed) {
+                ESP_LOGE(TAG, "Could not sync config.json.tmp; keeping the previous backup");
                 SD_MMC.remove("/monomesh/config.json.tmp");
             } else {
                 SD_MMC.remove("/monomesh/config.json");
                 if (SD_MMC.rename("/monomesh/config.json.tmp", "/monomesh/config.json")) {
+                    _settingsMirrorGeneration = _sdMountGeneration;
                     ESP_LOGI(TAG, "Saved settings to /sdcard/monomesh/config.json");
                 } else {
                     ESP_LOGE(TAG, "config.json swap failed: recovery file kept in /monomesh/config.json.tmp");
@@ -1188,9 +1203,7 @@ bool StorageManager::saveSettings(const SettingsConfig& cfg) {
         }
     }
 
-    // Report the real outcome: callers could not tell a NVS-full save from a successful one (every
-    // failure was already logged above, but the return value always lied).
-    return ok;
+    return true;
 }
 
 bool StorageManager::saveMapView(int32_t latE7, int32_t lonE7, uint8_t zoom) {
@@ -1219,7 +1232,7 @@ bool StorageManager::loadMapView(int32_t& latE7, int32_t& lonE7, uint8_t& zoom) 
 // Nav bar order: one comma-separated line on the SD card. Written only when the user picks a
 // function from the drawer, so it costs one tiny file write per selection and zero NVS writes.
 bool StorageManager::saveNavHistory(const int* order, int count) {
-    if (!_sdMounted || !order || count <= 0) return false;
+    if (!isSdMounted() || !order || count <= 0) return false;
     File f = SD_MMC.open("/monomesh/nav.txt", FILE_WRITE);
     if (!f) {
         ESP_LOGW(TAG, "Cannot write /monomesh/nav.txt");
@@ -1242,7 +1255,7 @@ bool StorageManager::saveNavHistory(const int* order, int count) {
 }
 
 bool StorageManager::loadNavHistory(int* order, int count) {
-    if (!_sdMounted || !order || count <= 0) return false;
+    if (!isSdMounted() || !order || count <= 0) return false;
     if (!SD_MMC.exists("/monomesh/nav.txt")) return false;
     File f = SD_MMC.open("/monomesh/nav.txt", FILE_READ);
     if (!f) return false;
@@ -1273,24 +1286,21 @@ bool StorageManager::loadNavHistory(int* order, int count) {
 }
 
 bool StorageManager::saveLearnedChannel(bool valid, uint8_t hash, const uint8_t* key, uint8_t keyLen, uint16_t hits) {
-    if (!valid || !key || keyLen == 0 || keyLen > 32) {
-        _pref.putBool("lcValid", false);
-        _pref.putUChar("lcKeyLen", 0);
-        _pref.putUShort("lcHits", 0);
-        return true;
+    if (valid && (!key || (keyLen != 16 && keyLen != 32))) return false;
+    LearnedChannel learned = {};
+    if (valid) {
+        learned.hash = hash;
+        learned.length = keyLen;
+        learned.hits = hits;
+        memcpy(learned.key, key, keyLen);
     }
-    _pref.putBool("lcValid", true);
-    _pref.putUChar("lcHash", hash);
-    _pref.putUChar("lcKeyLen", keyLen);
-    _pref.putBytes("lcKey", key, keyLen);
-    _pref.putUShort("lcHits", hits);
-    ESP_LOGI(TAG, "Persisted learned channel hash 0x%02x (%u byte key, %u hits)", (unsigned)hash,
-             (unsigned)keyLen, (unsigned)hits);
-    return true;
+    const bool saved = _pref.putBytes("learned_v1", &learned, sizeof(learned)) == sizeof(learned);
+    sodium_memzero(&learned, sizeof(learned));
+    return saved;
 }
 
 bool StorageManager::saveNodes(const std::vector<NodeRecord>& nodes) {
-    if (_sdMounted) return saveNodesCsv(nodes);
+    if (isSdMounted()) return saveNodesCsv(nodes);
     return saveNodesNvs(nodes);
 }
 
@@ -1327,8 +1337,9 @@ bool parseMessageCsvLine(const String& line, SavedMessage& sm) {
             const String head = rest.substring(0, c1);
             String tail = rest.substring(c1 + 1);
             const int c2 = tail.indexOf(',');
-            const String preset = (c2 >= 0) ? tail.substring(0, c2) : tail;
-            const String text = (c2 >= 0) ? tail.substring(c2 + 1) : String("");
+            if (c2 < 0) return false;
+            const String preset = tail.substring(0, c2);
+            const String text = tail.substring(c2 + 1);
             strncpy(sm.timeStr, head.c_str(), sizeof(sm.timeStr) - 1);
             strncpy(sm.channelPreset, preset.c_str(), sizeof(sm.channelPreset) - 1);
             strncpy(sm.text, text.c_str(), sizeof(sm.text) - 1);
@@ -1390,7 +1401,7 @@ void sanitizeQuotedField(String& s) {
 } // namespace
 
 bool StorageManager::saveNodesCsv(const std::vector<NodeRecord>& nodes) {
-    if (!_sdMounted) return false;
+    if (!isSdMounted()) return false;
 
     // tmp + rename: FILE_WRITE truncates nodes.csv first, so a power cut mid-write used to destroy
     // the whole node database. With the swap the old copy survives until the new one is complete.
@@ -1465,12 +1476,12 @@ bool StorageManager::saveNodesCsv(const std::vector<NodeRecord>& nodes) {
 bool StorageManager::loadNodes(std::vector<NodeRecord>& nodes) {
     // The NVS mirror is the safety net when the CSV is missing OR unreadable (a parser bug must
     // never end up as "the database is empty" and then be saved back over the file).
-    if (_sdMounted && SD_MMC.exists("/monomesh/nodes.csv") && loadNodesCsv(nodes)) return true;
+    if (isSdMounted() && SD_MMC.exists("/monomesh/nodes.csv") && loadNodesCsv(nodes)) return true;
     return loadNodesNvs(nodes);
 }
 
 bool StorageManager::loadNodesCsv(std::vector<NodeRecord>& nodes) {
-    if (!_sdMounted || !SD_MMC.exists("/monomesh/nodes.csv")) return false;
+    if (!isSdMounted() || !SD_MMC.exists("/monomesh/nodes.csv")) return false;
 
     File f = SD_MMC.open("/monomesh/nodes.csv", FILE_READ);
     if (!f) return false;
@@ -1661,7 +1672,7 @@ bool StorageManager::loadNodesNvs(std::vector<NodeRecord>& nodes) {
 }
 
 bool StorageManager::clearNodes() {
-    if (_sdMounted && SD_MMC.exists("/monomesh/nodes.csv")) {
+    if (isSdMounted() && SD_MMC.exists("/monomesh/nodes.csv")) {
         SD_MMC.remove("/monomesh/nodes.csv");
         ESP_LOGI(TAG, "Removed /sdcard/monomesh/nodes.csv");
     }
@@ -1677,16 +1688,8 @@ bool StorageManager::clearNodes() {
 }
 
 bool StorageManager::writeMessageToCsv(const SavedMessage& msg) {
-    if (!_sdMounted) return false;
+    if (!isSdMounted()) return false;
 
-    const bool exists = SD_MMC.exists("/monomesh/messages.csv");
-    File f = SD_MMC.open("/monomesh/messages.csv", FILE_APPEND);
-    if (!f) return false;
-    // Header also when the file exists but is empty: append can leave a 0-byte file behind and the
-    // loader would then skip the very first message row, mistaking it for the header.
-    if (!exists || f.size() == 0) {
-        f.println("id,from,to,sender,isOut,timestamp,isAck,time,preset,text");
-    }
     // Replace newlines in text to preserve CSV integrity
     char cleanText[sizeof(msg.text)];
     strncpy(cleanText, msg.text, sizeof(cleanText) - 1);
@@ -1710,8 +1713,6 @@ bool StorageManager::writeMessageToCsv(const SavedMessage& msg) {
     if (cleanPreset[0] == '\0') strncpy(cleanPreset, "MedFast", sizeof(cleanPreset) - 1);
     sanitizeCsvToken(cleanPreset);
 
-    // Format the row first and compare the written bytes with its length: Print::printf() returns
-    // the bytes actually written, so a disk-full partial write would otherwise look successful.
     char row[384];
     const int n = snprintf(row, sizeof(row), "%u,%u,%u,%s,%d,%u,%d,%s,%s,%s\n",
              (unsigned)msg.id,
@@ -1724,20 +1725,20 @@ bool StorageManager::writeMessageToCsv(const SavedMessage& msg) {
              cleanTime,
              cleanPreset,
              cleanText);
-    if (n <= 0 || (size_t)n >= sizeof(row)) {
-        ESP_LOGW(TAG, "messages.csv row does not fit the staging buffer");
-        f.close();
-        return false;
-    }
-    const size_t w = f.write(reinterpret_cast<const uint8_t*>(row), (size_t)n);
-    f.flush();
-    f.close();
-    if (w != (size_t)n) {
-        ESP_LOGW(TAG, "messages.csv append failed (%u/%d B, card full?): row not persisted",
-                 (unsigned)w, n);
-        return false;
-    }
-    return true;
+    if (n <= 0 || (size_t)n >= sizeof(row)) return false;
+
+    // "a+b" permits inspecting the tail and creates a missing file. Writes
+    // still go to the repaired EOF regardless of the read position.
+    FILE* file = fopen(messagesPath, "a+b");
+    if (!file) return false;
+    constexpr char header[] = "id,from,to,sender,isOut,timestamp,isAck,time,preset,text\n";
+    long size = 0;
+    const bool saved = repairChatTail(file, size) &&
+        (size != 0 || fwrite(header, 1, sizeof(header) - 1, file) == sizeof(header) - 1) &&
+        fwrite(row, 1, n, file) == (size_t)n && syncFile(file);
+    const bool closed = fclose(file) == 0;
+    if (!saved || !closed) ESP_LOGW(TAG, "Could not persist message to SD");
+    return saved && closed;
 }
 
 bool StorageManager::appendChatMessage(const SavedMessage& msg) {
@@ -1782,6 +1783,34 @@ bool StorageManager::appendChatMessage(const SavedMessage& msg) {
     return true;
 }
 
+bool StorageManager::readNvsMessage(const char* key, SavedMessage& message) {
+    // Older builds stored the same record with 160 bytes for text. Read both
+    // widths in place so changing the firmware never clears the ring.
+    constexpr size_t textOffset = offsetof(SavedMessage, text);
+    constexpr size_t suffixOffset = offsetof(SavedMessage, timestamp);
+    constexpr size_t legacyText = 160;
+    constexpr size_t legacySuffix = textOffset + legacyText;
+    uint8_t legacy[legacySuffix + sizeof(SavedMessage) - suffixOffset];
+    const size_t size = _pref.getBytesLength(key);
+    if (size == sizeof(message)) {
+        if (_pref.getBytes(key, &message, sizeof(message)) != sizeof(message)) return false;
+    } else if (size == sizeof(legacy)) {
+        if (_pref.getBytes(key, legacy, sizeof(legacy)) != sizeof(legacy)) return false;
+        message = {};
+        auto* bytes = reinterpret_cast<uint8_t*>(&message);
+        memcpy(bytes, legacy, legacySuffix);
+        memcpy(bytes + suffixOffset, legacy + legacySuffix, sizeof(legacy) - legacySuffix);
+    } else {
+        return false;
+    }
+    message.text[sizeof(message.text) - 1] = '\0';
+    message.senderShort[sizeof(message.senderShort) - 1] = '\0';
+    message.timeStr[sizeof(message.timeStr) - 1] = '\0';
+    message.channelPreset[sizeof(message.channelPreset) - 1] = '\0';
+    if (message.timeStr[0] == '\0') strncpy(message.timeStr, "--:--", sizeof(message.timeStr) - 1);
+    return true;
+}
+
 // Chronological contents of the NVS ring (oldest first). Used both by the boot fallback and by the
 // flush that moves standby-received messages into the CSV.
 void StorageManager::readNvsMessages(std::vector<SavedMessage>& messages) {
@@ -1796,22 +1825,14 @@ void StorageManager::readNvsMessages(std::vector<SavedMessage>& messages) {
         snprintf(key, sizeof(key), "msg_%u", (unsigned)idx);
         if (!_pref.isKey(key)) continue;   // hole left by an older build/partial write, no error log
         SavedMessage sm = {};
-        if (_pref.getBytes(key, &sm, sizeof(SavedMessage)) == sizeof(SavedMessage)) {
-            // Force NUL terminators: these blobs cross firmware versions and every consumer uses %s.
-            sm.text[sizeof(sm.text) - 1] = '\0';
-            sm.senderShort[sizeof(sm.senderShort) - 1] = '\0';
-            sm.timeStr[sizeof(sm.timeStr) - 1] = '\0';
-            sm.channelPreset[sizeof(sm.channelPreset) - 1] = '\0';
-            if (sm.timeStr[0] == '\0') strncpy(sm.timeStr, "--:--", sizeof(sm.timeStr) - 1);
-            messages.push_back(sm);
-        }
+        if (readNvsMessage(key, sm)) messages.push_back(sm);
     }
 }
 
 // The device receives messages while the SD card is unmounted (standby) and can only put them in the
 // NVS ring. Without this flush they would be invisible on the next boot, where the CSV wins.
 bool StorageManager::flushNvsMessagesToSd() {
-    if (!_sdMounted) return false;
+    if (!isSdMounted()) return false;
 
     if (_standbyChatMounted && SPIFFS.exists(standbyAcks)) {
         File pending = SPIFFS.open(standbyAcks, FILE_READ);
@@ -1820,8 +1841,8 @@ bool StorageManager::flushNvsMessagesToSd() {
             String line;
             while (pending.available()) {
                 uint32_t id, peer;
-                if (readLineBounded(pending, line, 32) && parseAck(line, id, peer) &&
-                    !appendAck(SD_MMC, sdAcks, id, peer)) {
+                if (readLineBounded(pending, line, 32, true) && parseAck(line, id, peer) &&
+                    !appendAck(true, id, peer)) {
                     complete = false;
                     break;
                 }
@@ -1840,24 +1861,32 @@ bool StorageManager::flushNvsMessagesToSd() {
     // 16 KB window always covers the 24 matching lines (a line is ~300 B at most) and keeps the scan
     // cheap even when the history has grown large.
     std::vector<std::pair<uint32_t, uint32_t>> knownIds;
-    if (SD_MMC.exists("/monomesh/messages.csv")) {
-        File f = SD_MMC.open("/monomesh/messages.csv", FILE_READ);
-        if (f) {
-            const size_t tailSpan = (24 + paths.size() + _pendingSdMessages.size()) * 512;
-            if (f.size() > tailSpan) {
-                f.seek(f.size() - tailSpan);
-                // drop the (possibly partial) first line of the window
-                String drop;
-                readLineBounded(f, drop, 512);
+    if (SD_MMC.exists(messagesCsv)) {
+        // A previous append may have reached the filesystem cache without a
+        // successful sync. Keep the flash copy until the SD confirms it.
+        FILE* file = fopen(messagesPath, "a+b");
+        if (!file) return false;
+        long size = 0;
+        const bool synced = repairChatTail(file, size) && syncFile(file);
+        const bool closed = fclose(file) == 0;
+        if (!synced || !closed) return false;
+
+        File f = SD_MMC.open(messagesCsv, FILE_READ);
+        if (!f) return false;
+        const size_t tailSpan = (24 + paths.size() + _pendingSdMessages.size()) * 512;
+        String line;
+        if (f.size() > tailSpan) {
+            if (!f.seek(f.size() - tailSpan)) return false;
+            readLineBounded(f, line, 512, true);
+        }
+        while (f.available()) {
+            const size_t before = f.position();
+            if (!readLineBounded(f, line, 512, true)) {
+                if (f.position() == before) return false;
+                continue;
             }
-            String line;
-            while (f.available()) {
-                if (!readLineBounded(f, line, 512)) continue;   // skip a corrupt/over-long row
-                uint32_t lineId = 0, sender = 0;
-                if (sscanf(line.c_str(), "%u,%u,", &lineId, &sender) == 2)
-                    knownIds.emplace_back(sender, lineId);
-            }
-            f.close();
+            SavedMessage record = {};
+            if (parseMessageCsvLine(line, record)) knownIds.emplace_back(record.fromNode, record.id);
         }
     }
 
@@ -1892,8 +1921,8 @@ bool StorageManager::flushNvsMessagesToSd() {
 }
 
 bool StorageManager::updateChatMessageAck(uint32_t id, uint32_t peer) {
-    bool updated = _sdMounted && appendAck(SD_MMC, sdAcks, id, peer);
-    if (!updated && _standbyChatMounted) updated = appendAck(SPIFFS, standbyAcks, id, peer);
+    bool updated = isSdMounted() && appendAck(true, id, peer);
+    if (!updated && _standbyChatMounted) updated = appendAck(false, id, peer);
     for (auto& pending : _pendingSdMessages) {
         if (pending.id == id && pending.isOutgoing &&
             (!peer || pending.toNode == peer || pending.toNode == UINT32_MAX)) pending.isAcked = true;
@@ -1906,7 +1935,7 @@ bool StorageManager::updateChatMessageAck(uint32_t id, uint32_t peer) {
         snprintf(key, sizeof(key), "msg_%u", (unsigned)i);
         if (!_pref.isKey(key)) continue; // ring hole left by an older build/partial write
         SavedMessage sm = {};
-        if (_pref.getBytes(key, &sm, sizeof(SavedMessage)) == sizeof(SavedMessage)) {
+        if (readNvsMessage(key, sm)) {
             if (sm.id == id && sm.isOutgoing && (!peer || sm.toNode == peer || sm.toNode == UINT32_MAX)) {
                 sm.isAcked = true;
                 _pref.putBytes(key, &sm, sizeof(SavedMessage));
@@ -1923,14 +1952,14 @@ bool StorageManager::loadChatMessages(std::vector<SavedMessage>& messages) {
 
     // Recovery: an interrupted remove+rename swap (see updateChatMessageAck) leaves the whole
     // history in messages.tmp with no messages.csv - put it back before loading.
-    if (_sdMounted && !SD_MMC.exists("/monomesh/messages.csv") && SD_MMC.exists("/monomesh/messages.tmp")) {
+    if (isSdMounted() && !SD_MMC.exists("/monomesh/messages.csv") && SD_MMC.exists("/monomesh/messages.tmp")) {
         if (SD_MMC.rename("/monomesh/messages.tmp", "/monomesh/messages.csv")) {
             ESP_LOGW(TAG, "Recovered /monomesh/messages.csv from an interrupted ACK update");
         }
     }
 
     // 1. Try loading from SD card first
-    if (_sdMounted && SD_MMC.exists("/monomesh/messages.csv")) {
+    if (isSdMounted() && SD_MMC.exists("/monomesh/messages.csv")) {
         File f = SD_MMC.open("/monomesh/messages.csv", FILE_READ);
         if (f) {
             // The history grows forever while live chat keeps only the newest MAX_MESSAGES per queue:
@@ -1947,7 +1976,11 @@ bool StorageManager::loadChatMessages(std::vector<SavedMessage>& messages) {
             }
             String line;
             while (f.available()) {
-                if (!readLineBounded(f, line, 512)) continue;   // skip a corrupt/over-long row
+                const size_t before = f.position();
+                if (!readLineBounded(f, line, 512, true)) {
+                    if (f.position() == before) break;
+                    continue;
+                }
                 line.trim();
                 if (line.length() == 0) continue;
 
@@ -2005,14 +2038,14 @@ bool StorageManager::loadChatMessages(std::vector<SavedMessage>& messages) {
         String line;
         while (journal.available()) {
             uint32_t id, peer;
-            if (!readLineBounded(journal, line, 32) || !parseAck(line, id, peer)) continue;
+            if (!readLineBounded(journal, line, 32, true) || !parseAck(line, id, peer)) continue;
             for (auto& message : messages) {
                 if (message.isOutgoing && message.id == id &&
                     (!peer || message.toNode == peer || message.toNode == UINT32_MAX)) message.isAcked = true;
             }
         }
     };
-    if (_sdMounted) applyAcks(SD_MMC, sdAcks);
+    if (isSdMounted()) applyAcks(SD_MMC, sdAcks);
     if (_standbyChatMounted) applyAcks(SPIFFS, standbyAcks);
     return !messages.empty();
 }
@@ -2033,7 +2066,7 @@ bool StorageManager::clearChatHistory() {
     }
     _pref.putUInt("m_head", 0);
     _pref.putUInt("m_cnt", 0);
-    if (_sdMounted) {
+    if (isSdMounted()) {
         if (SD_MMC.exists("/monomesh/messages.csv")) {
             SD_MMC.remove("/monomesh/messages.csv");
             ESP_LOGI(TAG, "Removed /sdcard/monomesh/messages.csv");

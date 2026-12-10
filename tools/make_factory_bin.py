@@ -6,11 +6,9 @@ Layout for a fresh installation:
     0x00000  bootloader.bin
     0x08000  partitions.bin
     0x10000  firmware.bin
+    0x610000 erased OTA boot metadata
 
-The padding covers the NVS and PHY partitions. Use only `firmware.bin` at
-0x10000 to update a device that already has this partition table and preserve
-its settings. Arduino's default PlatformIO upload also writes boot_app0.bin
-at 0xE000, an address inside MonoMesh's NVS partition.
+The padding covers NVS and PHY. Use migrate_ota.py for existing installations.
 
 The image header at 0x0 declares the flash mode used by the ROM to boot and it
 *MUST* be DIO (byte 2 == 0x02). With QIO the ESP32-S3 ROM cannot read the flash
@@ -22,7 +20,7 @@ only a hand-made merge stamped QIO into the header.
 
 This script fails loudly instead of producing such an image, and checks that
 the appended SHA-256 of every image is still valid and that the application
-fits in the `factory` partition.
+fits in the first OTA slot.
 
 Usage:
     python3 tools/make_factory_bin.py -o dist/MonoMesh.factory.bin
@@ -49,9 +47,20 @@ FLASH_MODES = {0x00: "QIO", 0x01: "QOUT", 0x02: "DIO", 0x03: "DOUT"}
 BOOTLOADER_OFFSET = 0x0
 PARTITION_OFFSET = 0x8000
 APP_OFFSET = 0x10000
+SECTOR_SIZE = 0x1000
+OTA_DATA_OFFSET = 0x610000
+OTA_DATA_SIZE = 0x2000
+OTA_SLOT_SIZE = 0x600000
 
-APP_TYPE = 0x00
-APP_SUBTYPE_FACTORY = 0x00
+NVS = ("nvs", 1, 2, 0x9000, 0x6000)
+PHY = ("phy_init", 1, 1, 0xf000, 0x1000)
+SPIFFS = ("spiffs", 1, 0x82, 0xe10000, 0x1e0000)
+LEGACY_LAYOUT = [NVS, PHY, ("factory", 0, 0, APP_OFFSET, 0xe00000), SPIFFS]
+OTA_LAYOUT = [
+    NVS, PHY, ("ota_0", 0, 0x10, APP_OFFSET, OTA_SLOT_SIZE),
+    ("otadata", 1, 0, OTA_DATA_OFFSET, OTA_DATA_SIZE),
+    ("ota_1", 0, 0x11, 0x620000, OTA_SLOT_SIZE), SPIFFS,
+]
 
 
 def die(message):
@@ -88,17 +97,19 @@ def parse_image(name, data):
 
 
 def parse_partitions(data):
-    """Return [(label, type, subtype, offset, size)] from a partition table."""
+    """Read an ESP-IDF partition table and validate its MD5 before using addresses."""
     entries = []
     for pos in range(0, len(data) - 31, 32):
+        if data[pos:pos + 16] == b"\xeb\xeb" + b"\xff" * 14:
+            if hashlib.md5(data[:pos]).digest() == data[pos + 16:pos + 32]:
+                return entries
+            break
         magic, ptype, subtype, offset, size = struct.unpack_from("<HBBII", data, pos)
         if magic != PARTITION_MAGIC:
             break
         label = data[pos + 12:pos + 28].split(b"\x00")[0].decode("ascii", "replace")
         entries.append((label, ptype, subtype, offset, size))
-    if not entries:
-        die("partition table: no valid entries")
-    return entries
+    raise ValueError("partition table has no valid MD5 record")
 
 
 def pad_to(data, size, name):
@@ -107,89 +118,46 @@ def pad_to(data, size, name):
     return data + bytes([ERASED]) * (size - len(data))
 
 
+def load_ota_build(build_dir):
+    bootloader = (build_dir / "bootloader.bin").read_bytes()
+    partitions = (build_dir / "partitions.bin").read_bytes()
+    application = (build_dir / "firmware.bin").read_bytes()
+    for name, image, limit in (("bootloader", bootloader, PARTITION_OFFSET),
+                               ("application", application, OTA_SLOT_SIZE)):
+        size, mode, hash_ok = parse_image(name, image)
+        if mode != DIO:
+            raise ValueError(f"{name} flash mode is {FLASH_MODES.get(mode, hex(mode))}, expected DIO")
+        if struct.unpack_from("<H", image, 12)[0] != 9:
+            raise ValueError(f"{name} is not an ESP32-S3 image")
+        if not hash_ok or size > limit:
+            raise ValueError(f"{name} has an invalid SHA-256 or exceeds its flash region")
+    if len(partitions) > SECTOR_SIZE or parse_partitions(partitions) != OTA_LAYOUT:
+        raise ValueError("unexpected OTA partition layout")
+    return bootloader, partitions, application
+
 def main():
     root = pathlib.Path(__file__).resolve().parent.parent
     parser = argparse.ArgumentParser(description="Build the 0x0 factory image")
-    parser.add_argument("--build-dir", default=str(root / ".pio" / "build" / "m5paper-mono"))
-    parser.add_argument("-o", "--output", default=str(root / "dist" / "MonoMesh.factory.bin"))
+    parser.add_argument("--build-dir", type=pathlib.Path, default=root / ".pio/build/m5paper-mono")
+    parser.add_argument("-o", "--output", type=pathlib.Path, default=root / "dist/MonoMesh.factory.bin")
     args = parser.parse_args()
+    try:
+        bootloader, partitions, application = load_ota_build(args.build_dir)
+    except (OSError, ValueError) as error:
+        die(error)
 
-    build_dir = pathlib.Path(args.build_dir)
-    output = pathlib.Path(args.output)
-
-    images = {}
-    for name, filename in (("bootloader", "bootloader.bin"), ("application", "firmware.bin")):
-        path = build_dir / filename
-        if not path.is_file():
-            die("%s not found: run `pio run -e m5paper-mono` first" % path)
-        images[name] = path.read_bytes()
-
-    partitions_path = build_dir / "partitions.bin"
-    if not partitions_path.is_file():
-        die("%s not found: run `pio run -e m5paper-mono` first" % partitions_path)
-    partitions = partitions_path.read_bytes()
-
-    problems = []
-    ends = {}
-    for name in ("bootloader", "application"):
-        end, mode, hash_ok = parse_image(name, images[name])
-        ends[name] = end
-        label = FLASH_MODES.get(mode, "unknown(0x%02X)" % mode)
-        print("%-11s %8d B  mode=%-3s hash=%s" % (
-            name, end, label,
-            "ok" if hash_ok else ("not present" if hash_ok is None else "INVALID")))
-        if mode != DIO:
-            problems.append(
-                "%s image header declares %s (0x%02X) at byte 2, expected DIO (0x02)"
-                % (name, label, mode))
-        if hash_ok is False:
-            problems.append("%s: appended SHA-256 does not match the image" % name)
-
-    entries = parse_partitions(partitions)
-    print("partitions  %8d B  %d entries" % (len(partitions), len(entries)))
-
-    factory = None
-    for label, ptype, subtype, offset, size in entries:
-        if ptype == APP_TYPE and subtype == APP_SUBTYPE_FACTORY:
-            factory = (label, offset, size)
-    if factory is None:
-        problems.append("partition table has no `factory` application partition")
-    else:
-        label, offset, size = factory
-        print("factory app `%s`: offset 0x%X size 0x%X" % (label, offset, size))
-        if offset != APP_OFFSET:
-            problems.append(
-                "factory partition starts at 0x%X, expected 0x%X" % (offset, APP_OFFSET))
-        if ends["application"] > size:
-            problems.append(
-                "application (%d B) does not fit in the factory partition (0x%X)"
-                % (ends["application"], size))
-
-    if problems:
-        for problem in problems:
-            print("error: %s" % problem, file=sys.stderr)
-        die("refusing to build the factory image; the bootloader image must "
-            "declare flash mode DIO (see platformio.ini)")
-
-    image = (
-        pad_to(images["bootloader"], PARTITION_OFFSET, "bootloader")
+    # Clear OTA selection even if a factory image is applied after an OTA.
+    image = pad_to(
+        pad_to(bootloader, PARTITION_OFFSET, "bootloader")
         + pad_to(partitions, APP_OFFSET - PARTITION_OFFSET, "partition table")
-        + images["application"]
+        + application,
+        OTA_DATA_OFFSET + OTA_DATA_SIZE, "factory image",
     )
 
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_bytes(image)
-
-    written = output.read_bytes()
-    if written[2] != DIO:
-        die("the written image has flash mode 0x%02X, expected DIO" % written[2])
-
-    digest = hashlib.sha256(written).hexdigest()
-    print("factory bin %s: %d B, header mode=DIO, sha256=%s" % (
-        output, len(written), digest))
-    print("factory install: esptool.py --chip esp32s3 write_flash 0x0 %s" % output)
-    print("existing MonoMesh install (same partition table): "
-          "esptool.py --chip esp32s3 write_flash 0x10000 %s" % (build_dir / "firmware.bin"))
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_bytes(image)
+    digest = hashlib.sha256(image).hexdigest()
+    print(f"factory bin {args.output}: {len(image)} B, header mode=DIO, sha256={digest}")
     return 0
 
 

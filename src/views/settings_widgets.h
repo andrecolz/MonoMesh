@@ -80,7 +80,7 @@ inline int layoutPagedRows(const RowDef* defs, int n, int page, RowRect* out = n
     int y = top;
     for (int i = 0; i < n; ++i) {
         const int h = rowHeight(defs[i].kind);
-        if (y + h > VIEW_BOTTOM) {
+        if (y + h > viewBottom()) {
             ++current;
             y = top;
         }
@@ -289,8 +289,7 @@ inline void sdCardRow(M5GFX& g, const RowRect& r, const char* value, float fract
 // Gray bar (black dot screen, black text) like every other view header.
 inline void header(M5GFX& g, const char* title) {
     const int top = viewTop();
-    headerBackground(g, top, VIEW_HEADER_HEIGHT);
-    g.drawFastHLine(0, top + VIEW_HEADER_HEIGHT, 480, TFT_BLACK);
+    drawAppHeaderBackground(g, top);
     g.setTextColor(TFT_BLACK);
     g.setTextDatum(textdatum_t::middle_left);
     g.setTextSize(2);

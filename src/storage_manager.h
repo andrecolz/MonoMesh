@@ -54,6 +54,8 @@ struct SettingsConfig {
     bool clockFlip180 = false;    // clock face turned 180° (upside-down wall mount)
     bool mapDarkTheme = false;    // map view: invert the container palette (device setting)
     bool showStatusBar = true;
+    bool showNavBar = true;
+    bool showDrawerHandle = false;
     uint8_t nodeRole;             // 0=CLIENT, 1=CLIENT_MUTE
     uint32_t nodeInfoIntervalSec; // default 10800 (3h)
     uint32_t telemetryIntervalSec;// default 1800 (30m)
@@ -135,14 +137,14 @@ public:
 
     static uint8_t getQuickFrontlight();
 
-    bool isSdMounted() const { return _sdMounted; }
+    bool isSdMounted() const { return _sdMounted && !_sdDetachPending; }
+    uint32_t getSdMountGeneration() const { return _sdMountGeneration; }
     // Unmount / remount the card around standby: cutting the SD rail with a mounted FAT is unsafe,
     // and when the slot is empty both calls are no-ops that just report the state.
-    bool unmountSd();
+    void updateSdCard();
+    bool unmountSd(uint32_t timeoutMs = 2000);
     bool remountSd();
-    // The map view keeps its .mmap container open for the whole session; every other
-    // SD user opens and closes per operation. Closing it before SD_MMC.end() avoids
-    // dangling FATFS handles after a standby/power-off, so the holder registers here.
+    // Closing the map container before SD_MMC.end() avoids a dangling FATFS handle.
     void setSdReleaseHook(void (*fn)(void*), void* arg) { _sdReleaseHook = fn; _sdReleaseArg = arg; }
     void clearSdReleaseHook(void* arg) { if (_sdReleaseArg == arg) { _sdReleaseHook = nullptr; _sdReleaseArg = nullptr; } }
     uint64_t getSdTotalBytes() const { return _sdTotalBytes; }
@@ -203,6 +205,7 @@ private:
     // Message ring helpers: the ring is written while the SD card is unmounted (standby), so its
     // entries must be flushed into the CSV as soon as the card is mounted again.
     void readNvsMessages(std::vector<SavedMessage>& messages);
+    bool readNvsMessage(const char* key, SavedMessage& message);
     bool writeMessageToCsv(const SavedMessage& msg);
     bool flushNvsMessagesToSd();
     // Recovery path: the settings mirror on the SD card is read back if NVS has no settings at all
@@ -232,6 +235,12 @@ private:
     std::vector<SavedMessage> _pendingSdMessages;
     Preferences _pref;
     bool _sdMounted = false;
+    bool _sdDetachPending = false;
+    int _sdDetectSample = -1;
+    uint32_t _sdPollAt = 0;
+    uint32_t _sdMountRetryAt = 0;
+    uint32_t _settingsMirrorGeneration = 0;
+    uint32_t _sdMountGeneration = 0;
     uint64_t _sdTotalBytes = 0;
     uint64_t _sdFreeBytes = 0;
 

@@ -8,14 +8,18 @@
 
 namespace MonoMesh {
 
+constexpr int DISPLAY_HEIGHT = 800;
 constexpr int STATUS_BAR_HEIGHT = 44;
+constexpr int NAV_BAR_HEIGHT = 70;
+constexpr int NAV_BAR_TOP = DISPLAY_HEIGHT - NAV_BAR_HEIGHT;
+constexpr int VIEW_HEADER_MARGIN = 4;
 constexpr int VIEW_HEADER_HEIGHT = 32;
 constexpr int VIEW_BODY_OFFSET = VIEW_HEADER_HEIGHT + 8;
-constexpr int VIEW_BOTTOM = 730; // exclusive, where the bottom navigation begins
 
 int viewTop();
+int viewBottom(); // exclusive
 inline int viewBodyTop() { return viewTop() + VIEW_BODY_OFFSET; }
-inline int viewHeight() { return VIEW_BOTTOM - viewTop(); }
+inline int viewHeight() { return viewBottom() - viewTop(); }
 
 // Network texts (node names, status strings, message bodies, channel labels learned from peers) and
 // the values recovered from config.json/NVS are untrusted byte sequences. The GLCD font of M5GFX
@@ -101,6 +105,13 @@ inline void headerBackground(M5GFX& gfx, int y, int h, int x = 0, int w = 480) {
     }
 }
 
+inline void drawAppHeaderBackground(M5GFX& gfx, int top) {
+    gfx.fillRect(0, top - VIEW_HEADER_MARGIN, 480, VIEW_HEADER_MARGIN, TFT_BLACK);
+    headerBackground(gfx, top, VIEW_HEADER_HEIGHT);
+    gfx.drawFastHLine(0, top, 480, TFT_BLACK);
+    gfx.drawFastHLine(0, top + VIEW_HEADER_HEIGHT, 480, TFT_BLACK);
+}
+
 class ViewBase {
 public:
     virtual ~ViewBase() = default;
@@ -111,6 +122,7 @@ public:
     virtual void draw(M5GFX& gfx) = 0;
     virtual bool handleTouch(const TouchEvent& ev) = 0;
     virtual void update() {}
+    virtual bool hasModal() const { return false; }
     // Pagination from the physical buttons: direction is -1 (page up / toward the start) or +1
     // (page down / toward the end). Views without pages simply return false.
     virtual bool scrollPage(int8_t direction) { (void)direction; return false; }

@@ -18,6 +18,7 @@ public:
     void onExit() override;
     void draw(M5GFX& gfx) override;
     bool handleTouch(const TouchEvent& ev) override;
+    bool hasModal() const override { return _modal != Modal::None; }
     void update() override;
     bool scrollPage(int8_t direction) override;
     bool resetToRoot() override;

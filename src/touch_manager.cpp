@@ -98,7 +98,7 @@ void TouchManager::update() {
 
     // Clamp within 480x800 portrait bounds
     if (rx < 0) rx = 0;
-    if (rx > 479) rx = 479;
+    if (rx >= TOUCH_WIDTH) rx = TOUCH_WIDTH - 1;
     if (ry < 0) ry = 0;
     if (ry > 799) ry = 799;
 

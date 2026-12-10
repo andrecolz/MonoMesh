@@ -14,7 +14,7 @@ Meshtastic nodes and does not require Bluetooth or Wi-Fi.
 
 ## Download and install
 
-**Current firmware: v1.2** · **Hardware: M5Stack Paper Mono**
+**Current firmware v1.3.1** · **M5Stack Paper Mono** · [Release notes](docs/releases/v1.3.1.md)
 
 ### Install with M5Burner
 
@@ -22,19 +22,16 @@ Open the [Paper Mono firmware catalog in M5Burner](https://burner.m5stack.com/de
 and search for **MonoMesh**. Select the MonoMesh entry for Paper Mono and follow
 M5Burner's installation prompts. Back up your device before flashing.
 
-If you don't see MonoMesh in the catalog or prefer a manual install, use the
-GitHub Actions build below.
+For the latest firmware and the migration package, see [GitHub Releases][release].
 
-### Manual install from GitHub Actions
+### Manual factory install
 
-1. Open the [successful v1.2 build](https://github.com/andrecolz/MonoMesh/actions/runs/47161228091#artifacts). Sign in to GitHub, download `MonoMesh-factory-bin` under **Artifacts**, and unzip it to get `MonoMesh.factory.bin`. If that artifact has expired, see the build instructions below.
+1. Download `MonoMesh.factory.bin` from the [release].
 2. Connect your Paper Mono over USB. Install [esptool](https://docs.espressif.com/projects/esptool/en/latest/esp32s3/) and replace `PORT` in the command below with your device's serial port.
 
 > [!WARNING]
 > The factory image replaces the existing firmware and overwrites NVS settings.
-> Back up your device before flashing. To keep settings on an existing MonoMesh
-> installation with the same partition table, flash only the application image at
-> `0x10000`, not the merged factory image.
+> For an existing installation, use the [USB migration](#one-time-usb-migration-from-an-existing-installation) or [Wi-Fi update](#firmware-updates) to keep your data.
 
 ```bash
 python3 -m pip install esptool
@@ -52,11 +49,60 @@ python3 tools/make_factory_bin.py -o dist/MonoMesh.factory.bin
 
 The merged image is also available from successful [CI builds on `main`](https://github.com/andrecolz/MonoMesh/actions/workflows/ci.yml?query=branch%3Amain+is%3Asuccess).
 
+## Firmware updates
+
+On a Paper Mono with the OTA layout, connect to Wi-Fi and open **Settings →
+Storage & Info → Firmware update → Check GitHub Releases**. Select **Install**
+when a newer version is available. The device verifies the signed release
+manifest and the firmware checksum, then restarts into the new firmware.
+
+### One-time USB migration from an existing installation
+
+Extract `MonoMesh-USB-migration.zip` from the [release], or build in this
+checkout with `pio run -e m5paper-mono`. Connect the Paper Mono over USB, close
+any serial monitor, and hold the side button for about two seconds. Release it
+when the LED starts blinking to enter [download mode]. In the extracted
+directory, run the commands below. From the checkout, use
+`python3 tools/migrate_ota.py` instead. Replace `/dev/ttyACM0` with the device's
+port, for example `COM4` on Windows.
+
+```bash
+python3 -m pip install esptool==4.9.0
+python3 migrate_ota.py --port /dev/ttyACM0
+```
+
+The script checks the installed partition table, backs up NVS, PHY and SPIFFS,
+and verifies that those regions are byte-for-byte identical after flashing.
+It leaves the microSD alone. Keep the private `monomesh-backup-<device-id>`
+directory until you have checked your settings and chat history. It contains
+keys and saved Wi-Fi credentials. If the partition-table write is interrupted,
+rerun with the same device and `--backup-dir` argument. Use the migration script for
+the first OTA installation. The standard PlatformIO serial upload writes
+Arduino's `boot_app0.bin` into MonoMesh's NVS region.
+
+### Publishing a release
+
+Set the version in `src/firmware_version.h`, write the notes in
+`docs/releases/vMAJOR.MINOR.PATCH.md`, and push the matching tag. CI tests and
+builds the release. When the repository has the `OTA_SIGNING_KEY` Actions
+secret, CI also signs the manifest and publishes the assets. The secret must
+match `tools/ota_public_key.pem`.
+
+To keep the signing key local, use `tools/make_ota_release.py` with the matching
+tag and PEM key, then attach its three outputs and `MonoMesh.factory.bin` to
+the GitHub release. The Paper Mono checks the latest release and downloads the
+application from its versioned URL.
+
+[release]: https://github.com/andrecolz/MonoMesh/releases/latest
+[download mode]: https://docs.m5stack.com/en/arduino/papermono/program
+
 ## What it can do
 
 - **Mesh messaging** — broadcast channels and end-to-end encrypted direct
   messages (X25519 + AES-256-CCM, Meshtastic 2.5+ PKI), ACK/NAK, retries and
   managed-flooding relay, with unread badges and message history on screen.
+  In PKI mode, a direct message waits for the recipient's key. Disable **DM PKI**
+  in channel settings to send direct messages using the shared channel key.
 - **Node list** — name, PKI lock, RSSI/SNR and hop count, with model, MAC and
   coordinates in the detail panel; telemetry (device, environment, air quality),
   traceroute, waypoints received and NeighborInfo transmitted.
@@ -77,6 +123,10 @@ The merged image is also available from successful [CI builds on `main`](https:/
   three buzzer ringtones, optional frontlight while ringing and per-alarm
   "wake from off": the RTC alarm can power the board back on. They ring as a
   popup in the UI and on the clock face (with the alarm name) in standby/clock.
+  If several alarms are due, dismiss each one to hear the next.
+- **Microphone recorder** — saves WAV files to the MicroSD card. On mount,
+  the firmware recovers audio from interrupted recordings when samples made
+  it to disk.
 - **Power modes** — power off, standby with the radio always listening, giant
   clock, clock + RX; battery protection and configurable power-button action.
 - **Works without MicroSD** — settings and keys persist in NVS. Internal flash
