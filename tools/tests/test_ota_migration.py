@@ -1,3 +1,4 @@
+import binascii
 import hashlib
 from pathlib import Path
 import struct
@@ -12,7 +13,7 @@ from make_factory_bin import (  # noqa: E402
     APP_OFFSET, BOOTLOADER_OFFSET, LEGACY_LAYOUT, OTA_DATA_OFFSET, OTA_LAYOUT,
     PARTITION_OFFSET, SECTOR_SIZE, parse_partitions,
 )
-from migrate_ota import PROTECTED, migrate, reboot_device, write_images  # noqa: E402
+from migrate_ota import PROTECTED, migrate, reboot_device, recover_ota, write_images  # noqa: E402
 
 
 def partition_table(entries):
@@ -32,6 +33,9 @@ class FakeDevice:
 
     def read_flash(self, offset, size):
         return bytes(self.flash[offset:offset + size])
+
+    def flash_md5sum(self, offset, size):
+        return hashlib.md5(self.read_flash(offset, size)).hexdigest()
 
     def write(self, *pairs):
         for offset, path in zip(pairs[::2], pairs[1::2]):
@@ -103,6 +107,28 @@ class MigrationTest(unittest.TestCase):
         device.write_reg.assert_called_once_with(device.RTC_CNTL_OPTION1_REG, 0, 1)
         device.watchdog_reset.assert_called_once_with()
         device.hard_reset.assert_not_called()
+
+    def test_recover_ota_keeps_the_active_slot_and_its_boot_record(self):
+        flash = self.device.flash
+        flash[PARTITION_OFFSET:PARTITION_OFFSET + SECTOR_SIZE] = partition_table(OTA_LAYOUT)
+        sequence = struct.pack("<I", 1)
+        record = sequence + b"\xff" * 20 + struct.pack("<II", 2, binascii.crc32(sequence, 0xffffffff))
+        flash[OTA_DATA_OFFSET:OTA_DATA_OFFSET + len(record)] = record
+        flash[APP_OFFSET] = 0xe9
+        struct.pack_into("<H", flash, APP_OFFSET + 12, 9)
+        ota_1 = next(entry[3] for entry in OTA_LAYOUT if entry[0] == "ota_1")
+        original_app = self.device.read_flash(APP_OFFSET, SECTOR_SIZE)
+        original_record = self.device.read_flash(OTA_DATA_OFFSET, SECTOR_SIZE)
+        protected = [self.device.flash_md5sum(offset, size) for _, _, _, offset, size in PROTECTED]
+
+        recover_ota(self.device, self.build, self.device.write)
+
+        self.assertEqual(self.device.writes, [ota_1, OTA_DATA_OFFSET + SECTOR_SIZE])
+        self.assertEqual(self.device.read_flash(ota_1, len(self.build[2])), self.build[2])
+        self.assertEqual(self.device.read_flash(APP_OFFSET, SECTOR_SIZE), original_app)
+        self.assertEqual(self.device.read_flash(OTA_DATA_OFFSET, SECTOR_SIZE), original_record)
+        self.assertEqual([self.device.flash_md5sum(offset, size) for _, _, _, offset, size in PROTECTED], protected)
+        self.assertEqual(struct.unpack_from("<I20sI", flash, OTA_DATA_OFFSET + SECTOR_SIZE)[::2], (2, 0))
 
 
 if __name__ == "__main__":

@@ -2,9 +2,12 @@
 """Migrate an existing Paper Mono to the MonoMesh OTA flash layout over USB."""
 
 import argparse
+import binascii
 from contextlib import ExitStack
+import hashlib
 import os
 from pathlib import Path
+import struct
 import sys
 import tempfile
 
@@ -57,6 +60,60 @@ def reboot_device(device):
         device.watchdog_reset()
     else:
         device.hard_reset()
+
+
+def recover_ota(device, build, write_flash):
+    table = read_region(device, PARTITION_OFFSET, SECTOR_SIZE)
+    if parse_partitions(table) != OTA_LAYOUT:
+        raise ValueError("USB OTA recovery requires the MonoMesh OTA partition layout")
+
+    metadata = read_region(device, OTA_DATA_OFFSET, OTA_DATA_SIZE)
+    records = []
+    for offset in (0, SECTOR_SIZE):
+        seq, _, state, crc = struct.unpack_from("<I20sII", metadata, offset)
+        if 0 < seq < 0xffffffff and state in (0, 1, 2, 0xffffffff):
+            if binascii.crc32(metadata[offset:offset + 4], 0xffffffff) == crc:
+                records.append((seq, state, offset))
+    if not records:
+        raise ValueError("could not find the existing OTA boot selection")
+    seq, state, active_record = max(records, key=lambda record: record[0])
+    if state in (0, 1) or seq == 0xfffffffe:
+        raise ValueError("boot the current firmware successfully before starting USB OTA recovery")
+
+    slots = sorted((entry for entry in OTA_LAYOUT if entry[1] == 0), key=lambda entry: entry[2])
+    active = slots[(seq - 1) % len(slots)]
+    inactive = slots[seq % len(slots)]
+    header = read_region(device, active[3], 24)
+    if header[0] != 0xe9 or struct.unpack_from("<H", header, 12)[0] != 9:
+        raise ValueError("existing OTA selection does not point to an ESP32-S3 application")
+
+    application = build[2]
+    digest = hashlib.md5(application).hexdigest()
+    protected = (*PROTECTED, active)
+    before = {label: device.flash_md5sum(offset, size) for label, _, _, offset, size in protected}
+    with tempfile.TemporaryDirectory(prefix="monomesh-ota-recover-") as temp:
+        firmware = Path(temp) / "firmware.bin"
+        firmware.write_bytes(application)
+        write_flash(inactive[3], str(firmware))
+        if device.flash_md5sum(inactive[3], len(application)) != digest:
+            raise ValueError("new OTA slot failed readback")
+        for label, _, _, offset, size in protected:
+            if device.flash_md5sum(offset, size) != before[label]:
+                raise ValueError(f"{label} changed during OTA recovery")
+
+        # Set the new image to NEW. The bootloader keeps the other valid record
+        # and can return to it if the new firmware fails its startup checks.
+        previous = metadata[active_record:active_record + SECTOR_SIZE]
+        next_record = SECTOR_SIZE - active_record
+        next_seq = struct.pack("<I", seq + 1)
+        new_data = next_seq + b"\xff" * 20 + struct.pack("<II", 0, binascii.crc32(next_seq, 0xffffffff))
+        selection = Path(temp) / "otadata.bin"
+        selection.write_bytes(new_data.ljust(SECTOR_SIZE, b"\xff"))
+        write_flash(OTA_DATA_OFFSET + next_record, str(selection))
+        if (read_region(device, OTA_DATA_OFFSET + next_record, SECTOR_SIZE) != selection.read_bytes() or
+                read_region(device, OTA_DATA_OFFSET + active_record, SECTOR_SIZE) != previous):
+            raise ValueError("OTA selection failed readback")
+    print(f"OTA recovery verified. The new firmware will boot from {inactive[0]}.")
 
 
 def migrate(device, directory, build, write_flash):
@@ -123,6 +180,7 @@ def main():
     parser.add_argument("--build-dir", type=Path, default=default_build)
     parser.add_argument("--backup-dir", type=Path, default=Path.cwd(), help="parent folder for the device backup")
     parser.add_argument("--baud", type=int, default=460800)
+    parser.add_argument("--recover-ota", action="store_true", help="install into the inactive slot of an existing OTA layout")
     args = parser.parse_args()
 
     try:
@@ -147,7 +205,13 @@ def main():
         directory = args.backup_dir / f"monomesh-backup-{mac}"
         device.change_baud(args.baud)
 
-        migrate(device, directory, build, lambda *pairs: write_images(device, *pairs))
+        def write_flash(*pairs):
+            write_images(device, *pairs)
+
+        if args.recover_ota:
+            recover_ota(device, build, write_flash)
+        else:
+            migrate(device, directory, build, write_flash)
         reboot_device(device)
     except (OSError, ValueError, esptool.FatalError) as error:
         parser.exit(1, f"error: {error}\n")

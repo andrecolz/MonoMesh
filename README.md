@@ -14,7 +14,7 @@ Meshtastic nodes and does not require Bluetooth or Wi-Fi.
 
 ## Download and install
 
-**Current firmware v1.3.1** · **M5Stack Paper Mono** · [Release notes](docs/releases/v1.3.1.md)
+**Current firmware v1.3.2** · **M5Stack Paper Mono** · [Release notes](docs/releases/v1.3.2.md)
 
 ### Install with M5Burner
 
@@ -79,6 +79,17 @@ keys and saved Wi-Fi credentials. If the partition-table write is interrupted,
 rerun with the same device and `--backup-dir` argument. Use the migration script for
 the first OTA installation. The standard PlatformIO serial upload writes
 Arduino's `boot_app0.bin` into MonoMesh's NVS region.
+
+### USB recovery for a device that already has the OTA layout
+
+If v1.3.0 or v1.3.1 reports **GitHub connection failed**, extract the migration
+bundle from v1.3.2 or newer. With the device in USB download mode, run the
+command below. The script writes the inactive slot and leaves the existing
+firmware available for rollback.
+
+```bash
+python3 migrate_ota.py --port /dev/ttyACM0 --recover-ota
+```
 
 ### Publishing a release
 

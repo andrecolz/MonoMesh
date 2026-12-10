@@ -981,21 +981,33 @@ void ViewSettings::drawFirmware(M5GFX& gfx) {
     const auto status = OtaService::getInstance().status();
     _otaRevision = status.revision;
     header(gfx, "FIRMWARE UPDATE");
-    infoRow(gfx, standardRow(0), "Installed version", MONOMESH_VERSION);
+    const auto drawFirmwareRow = [&](int index, const char* text, uint16_t background) {
+        const RowRect row = standardRow(index);
+        card(gfx, CONTENT_X, row.y, CONTENT_W, row.h, background);
+        gfx.setTextColor(TFT_BLACK, background);
+        gfx.setTextDatum(textdatum_t::middle_center);
+        gfx.setTextSize(2.5f);
+        if (gfx.textWidth(text) > CONTENT_W - 32) gfx.setTextSize(2);
+        gfx.drawString(text, CONTENT_X + CONTENT_W / 2, row.y + row.h / 2);
+    };
+
+    char installed[40];
+    snprintf(installed, sizeof(installed), "Installed v%s", MONOMESH_VERSION);
+    drawFirmwareRow(0, installed, TFT_LIGHTGRAY);
     if (status.state == State::Installing) {
         char progress[64];
         snprintf(progress, sizeof(progress), "%s %u%%", status.message, status.progress);
-        infoRow(gfx, standardRow(1), "Update", progress);
+        drawFirmwareRow(1, progress, TFT_LIGHTGRAY);
         return;
     }
-    infoRow(gfx, standardRow(1), "Update", status.message);
+    drawFirmwareRow(1, status.message, TFT_LIGHTGRAY);
     if (status.state == State::Checking || status.state == State::PreparingRestart ||
         status.state == State::Restarting) return;
-    actionRow(gfx, standardRow(2), "Check GitHub Releases");
+    drawFirmwareRow(2, "Check GitHub Releases", TFT_WHITE);
     if (status.state == State::Available) {
         char action[32];
         snprintf(action, sizeof(action), "Install v%s", status.version);
-        actionRow(gfx, standardRow(3), action);
+        drawFirmwareRow(3, action, TFT_WHITE);
     }
 }
 

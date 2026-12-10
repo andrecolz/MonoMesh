@@ -37,6 +37,8 @@ constexpr char TARGET[] = "monomesh-paper-mono-ota-v1";
 constexpr char MANIFEST[] = "monomesh-ota.txt";
 constexpr char BINARY[] = "monomesh-paper-mono.bin";
 constexpr size_t MAX_MANIFEST = 384;
+constexpr size_t MAX_REDIRECT_URL = 2048;
+constexpr int HTTP_BUFFER_SIZE = 4096;
 constexpr size_t SECTOR_SIZE = SPI_FLASH_SEC_SIZE;
 constexpr uint32_t MIC_STOP_TIMEOUT_MS = 5000;
 constexpr uint32_t BOOT_HEALTH_TIMEOUT_MS = 15000;
@@ -47,33 +49,17 @@ constexpr uint64_t BOOT_WATCHDOG_US = 60000000;
 
 class Download {
 public:
-    ~Download() { if (_client) esp_http_client_cleanup(_client); }
+    ~Download() { close(); }
 
     bool open(const char* url) {
-        esp_http_client_config_t config = {};
-        config.crt_bundle_attach = esp_crt_bundle_attach;
-        config.disable_auto_redirect = true;
-        config.timeout_ms = 7000;
-        config.user_agent = "MonoMesh-OTA";
-        config.event_handler = receiveHeader;
-        config.user_data = this;
-
-        for (int attempt = 0; attempt < 5; ++attempt) {
-            if (strncmp(url, "https://", 8) != 0) return false;
-            config.url = url;
-            _client = esp_http_client_init(&config);
-            _redirect[0] = '\0';
-            if (!_client || esp_http_client_open(_client, 0) != ESP_OK) return false;
-            _length = esp_http_client_fetch_headers(_client);
-            _code = esp_http_client_get_status_code(_client);
-            if (_code == 200) return _length >= 0;
-            if (_code != 301 && _code != 302 && _code != 303 && _code != 307 && _code != 308) return false;
-            // A fresh client drops any body bytes cached during the redirect.
-            esp_http_client_cleanup(_client);
-            _client = nullptr;
-            url = _redirect;
-        }
-        return false;
+        if (openOnce(url)) return true;
+        // A CDN connection can close before the headers arrive. Start again
+        // from the release URL so the retry gets a fresh signed redirect.
+        if (_code == 404) return false;
+        close();
+        _code = 0;
+        delay(300);
+        return openOnce(url);
     }
 
     int read(void* buffer, size_t length) {
@@ -84,6 +70,56 @@ public:
     int code() const { return _code; }
 
 private:
+    void close() {
+        if (_client) esp_http_client_cleanup(_client);
+        _client = nullptr;
+    }
+
+    bool openOnce(const char* url) {
+        esp_http_client_config_t config = {};
+        config.crt_bundle_attach = esp_crt_bundle_attach;
+        config.disable_auto_redirect = true;
+        config.timeout_ms = 7000;
+        // The default 512-byte buffers can split GitHub's Location header and
+        // cannot hold the request line for the resulting signed asset URL.
+        config.buffer_size = HTTP_BUFFER_SIZE;
+        config.buffer_size_tx = HTTP_BUFFER_SIZE;
+        config.user_agent = "MonoMesh-OTA";
+        config.event_handler = receiveHeader;
+        config.user_data = this;
+
+        for (int attempt = 0; attempt < 5; ++attempt) {
+            if (strncmp(url, "https://", 8) != 0) return false;
+            config.url = url;
+            _client = esp_http_client_init(&config);
+            _redirect[0] = '\0';
+            if (!_client) {
+                ESP_LOGW(TAG, "Could not initialize HTTPS client");
+                return false;
+            }
+            const esp_err_t error = esp_http_client_open(_client, 0);
+            if (error != ESP_OK) {
+                ESP_LOGW(TAG, "HTTPS open failed on request %d: %s", attempt + 1, esp_err_to_name(error));
+                return false;
+            }
+            _length = esp_http_client_fetch_headers(_client);
+            _code = esp_http_client_get_status_code(_client);
+            if (_code == 200) return _length >= 0;
+            if (_code != 301 && _code != 302 && _code != 303 && _code != 307 && _code != 308) {
+                ESP_LOGW(TAG, "Unexpected GitHub HTTP status %d on request %d", _code, attempt + 1);
+                return false;
+            }
+            if (strncmp(_redirect, "https://", 8) != 0) {
+                ESP_LOGW(TAG, "Invalid HTTPS redirect on request %d", attempt + 1);
+                return false;
+            }
+            // A fresh client drops any body bytes cached during the redirect.
+            close();
+            url = _redirect;
+        }
+        return false;
+    }
+
     static esp_err_t receiveHeader(esp_http_client_event_t* event) {
         if (event->event_id != HTTP_EVENT_ON_HEADER || strcasecmp(event->header_key, "Location") != 0) return ESP_OK;
         auto& self = *static_cast<Download*>(event->user_data);
@@ -93,7 +129,7 @@ private:
     }
 
     esp_http_client_handle_t _client = nullptr;
-    char _redirect[2048] = {};
+    char _redirect[MAX_REDIRECT_URL] = {};
     int _length = -1;
     int _code = 0;
 };
@@ -325,6 +361,7 @@ void OtaService::checkRelease() {
         return;
     }
     if (nextVersion <= currentVersion) {
+        ESP_LOGI(TAG, "Verified GitHub release v%s. Installed firmware is up to date", fields[1]);
         setStatus(State::UpToDate, "Firmware is up to date");
         return;
     }
