@@ -17,6 +17,7 @@ public:
     void onEnter() override;
     void onExit() override;
     void draw(M5GFX& gfx) override;
+    void onKey(Keyboard::Key key) override;
     bool handleTouch(const TouchEvent& ev) override;
     bool hasModal() const override { return _modal != Modal::None; }
     void update() override;
@@ -48,10 +49,6 @@ private:
     uint8_t _arrowHeld = 0; // encoded picker arrow id, 0 = none
     uint32_t _arrowNextRepeatMs = 0;
 
-    // ---- debounced persistence ----
-    bool _savePending = false;
-    uint32_t _saveAtMs = 0;
-
     // ---- drawing ----
     void drawList(M5GFX& gfx);
     void drawEditor(M5GFX& gfx);
@@ -66,7 +63,6 @@ private:
     void openEditor(int index);
     void closeEditor();
     void applyEdit();
-    void markSavePending();
     bool stepArrow(uint8_t button); // picker arrow step, returns true when the value changed
 };
 

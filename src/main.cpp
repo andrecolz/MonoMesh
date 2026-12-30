@@ -1,3 +1,8 @@
+#include "settings_service.h"
+#include "firmware_version.h"
+#if MONOMESH_HAS_LORA
+#include "adsb_service.h"
+#endif
 #include <Arduino.h>
 #include <esp_log.h>
 #include <esp_timer.h>
@@ -7,7 +12,9 @@
 #include "clock_mode.h"
 #include "epd_driver.h"
 #include "touch_manager.h"
+#if MONOMESH_HAS_LORA
 #include "mesh_service.h"
+#endif
 #include "mic_recorder.h"
 #include "ota_service.h"
 #include "storage_manager.h"
@@ -44,6 +51,9 @@ static constexpr uint32_t CLOCK_PEEK_SLICE_MS = 250; // sleep cap so the light g
 
 static uint32_t s_btnDownUpdateAt = 0;
 static bool s_btnDownDefaultGesture = false;
+#if MONOMESH_HAS_LORA
+static bool s_btnDownAdsbGesture = false;
+#endif
 
 using namespace MonoMesh;
 
@@ -54,8 +64,12 @@ void setup() {
 
     if (Serial) {
         Serial.println("\n\n=================================================");
+#if MONOMESH_HAS_LORA
         Serial.printf("  MonoMesh v%s (Meshtastic Standalone)         \n", MONOMESH_VERSION);
         Serial.println("  Hardware: M5Stack Paper Mono (ESP32-S3 + SX1262)");
+#else
+        Serial.printf("  MonoMesh v%s (PaperMono Lite)\n", MONOMESH_VERSION);
+#endif
         Serial.println("=================================================");
     }
     ESP_LOGI(TAG, "Booting MonoMesh...");
@@ -65,7 +79,12 @@ void setup() {
              (unsigned)s_bootCount);
 
     // Retrieve saved brightness from NVS before initializing display to prevent 100% blast
+#if MONOMESH_HAS_LORA
     uint8_t initBrightness = StorageManager::getQuickFrontlight();
+#else
+    SettingsService::getInstance().load();
+    uint8_t initBrightness = SettingsService::getInstance().getFrontlight();
+#endif
 
     // 1. Initialize Board Support Package (Power rails, I2C, M5PM1, M5IOE1) with saved brightness
     const bool boardReady = BSP::getInstance().init(initBrightness);
@@ -79,14 +98,32 @@ void setup() {
         ESP_LOGW(TAG, "StorageManager partial init");
     }
 
+    // Leave contiguous internal memory for FreeRTOS stacks, BLE and I2S DMA.
+    // The board default sends even 4 KiB general-purpose allocations to internal RAM.
+    if (psramFound()) heap_caps_malloc_extmem_enable(256);
+
     // Ensure buttons have internal pull-ups enabled
     pinMode(GPIO_NUM_2, INPUT_PULLUP);
     pinMode(GPIO_NUM_3, INPUT_PULLUP);
+
+    // On the first boot after an update, use the display warm-up time for
+    // a non-fatal accelerometer check. Flat placement is valid at boot.
+    auto& bsp = BSP::getInstance();
+    const bool checkImu = boardReady && OtaService::getInstance().bootVerificationPending()
+                       && bsp.startAcceleration();
 
     // 3. Initialize E-Paper Driver (SSD1677)
     const bool displayReady = EPDDriver::getInstance().init();
     if (!displayReady) {
         ESP_LOGE(TAG, "EPD Driver Initialization failed!");
+    }
+
+    if (checkImu) {
+        float x, y, z;
+        if (bsp.readAcceleration(x, y, z)) {
+            ESP_LOGI(TAG, "BMI270 boot sample (mg): %d %d %d", int(x * 1000), int(y * 1000), int(z * 1000));
+        }
+        bsp.stopAcceleration();
     }
 
     // 4. Initialize Touch Manager (FT6336G)
@@ -95,11 +132,15 @@ void setup() {
         ESP_LOGE(TAG, "Touch Manager Initialization failed!");
     }
 
+#if MONOMESH_HAS_LORA
     // 5. Initialize LoRa Meshtastic Service (SX1262)
     const bool meshReady = MeshService::getInstance().init();
     if (!meshReady) {
         ESP_LOGE(TAG, "Mesh Service Initialization failed!");
     }
+#else
+    constexpr bool meshReady = true;
+#endif
 
     ConnectivityService::getInstance().init();
 
@@ -114,16 +155,21 @@ void setup() {
     AlarmService::getInstance().init();
 
     // Ensure BSP frontlight matches loaded configuration
-    BSP::getInstance().setFrontlight(MeshService::getInstance().getFrontlight());
+    BSP::getInstance().setFrontlight(SettingsService::getInstance().getFrontlight());
 
-    // Initial render
+    // Reopen the update screen during the first boot into a pending image.
+    if (uiReady && OtaService::getInstance().bootVerificationPending()) {
+        UIEngine::getInstance().openFirmwareUpdate();
+    }
     UIEngine::getInstance().render();
     OtaService::getInstance().completeBootSetup(
         boardReady && storageReady && displayReady && touchReady && meshReady && uiReady);
 
+#if MONOMESH_HAS_LORA
     ESP_LOGI(TAG, "MonoMesh System Ready! Node ID: %s (%s)",
              MeshService::getInstance().getLocalIdStr(),
              MeshService::getInstance().getLocalLongName());
+#endif
 }
 
 // ---- Low-battery protection ----
@@ -151,7 +197,6 @@ static void checkLowBattery() {
             s_lowSamples = 0;
             ESP_LOGW(TAG, "Battery at %d mV (<= %d mV): low-battery shutdown",
                      bs.voltageMv, BSP::LOW_BATTERY_CUTOFF_MV);
-            MeshService::getInstance().saveConfig();
             BSP::getInstance().lowBatteryShutdown();
         }
     } else {
@@ -164,20 +209,31 @@ static void checkLowBattery() {
 // timer slices. Returns to the normal loop when the mode is left.
 static void handleLowPowerMode() {
     BSP& bsp = BSP::getInstance();
+#if MONOMESH_HAS_LORA
     MeshService& mesh = MeshService::getInstance();
+#endif
     const BSP::PowerMode mode = bsp.getPowerMode();
+#if MONOMESH_HAS_LORA
     const bool radioOn = mode != BSP::PowerMode::Clock && mesh.isRadioEnabled();
+#else
+    constexpr bool radioOn = false;
+#endif
     auto& connectivity = ConnectivityService::getInstance();
     if (connectivity.wifiEnabled() || connectivity.bluetoothEnabled()) connectivity.suspend();
+#if MONOMESH_HAS_LORA
     if (mode == BSP::PowerMode::Clock && mesh.isRadioActive()) mesh.suspendRadio();
     const bool canSleep = !connectivity.wifiEnabled() && !connectivity.bluetoothEnabled() &&
                           (mode != BSP::PowerMode::Clock || !mesh.isRadioActive());
-    const bool clockOn = (mode != BSP::PowerMode::Standby);
+#else
+    const bool canSleep = !connectivity.wifiEnabled() && !connectivity.bluetoothEnabled();
+#endif
     static uint32_t s_phantomWakes = 0;
 
+#if MONOMESH_HAS_LORA
     // In the listening modes the radio stays in continuous RX and the core-0 task drains its FIFO,
     // so incoming messages are never lost while the CPU sleeps.
     if (radioOn) mesh.update();
+#endif
 
     // Wake conditions. The button level is sampled at every wake and, in the clock modes, the light
     // sleep also wakes on the button GPIO so a short tap is not lost (see lowPowerLightSleep). The
@@ -232,13 +288,12 @@ static void handleLowPowerMode() {
         if (!s_alarmScreen) {
             s_alarmScreen = true;
             if (alarms.ringBacklight()) {
-                const uint8_t userFl = mesh.getFrontlight();
+                const uint8_t userFl = SettingsService::getInstance().getFrontlight();
                 bsp.setFrontlight(userFl > 0 ? userFl : AlarmService::DEFAULT_BACKLIGHT_PERCENT);
             }
             // The clock modes already show the face: this redraw adds the name banner. STANDBY shows
             // the logo instead, so the alarm brings the clock up on its own.
-            ClockMode::getInstance().drawFace(mesh.getClockLandscape(), mesh.getClockFlip180(),
-                                              alarms.ringingName());
+            ClockMode::getInstance().drawFace(alarms.ringingName());
         }
 
         // The touch panel is not a wake source, but while the alarm rings a tap must stop it.
@@ -267,7 +322,7 @@ static void handleLowPowerMode() {
 
         // Keep the minute change alive while the alarm clock face is on the panel. Drive the buzzer
         // tone deadline (alarmTone is a one-shot like beep) and keep the battery protection running.
-        ClockMode::getInstance().maybeRefresh(mesh.getClockLandscape(), mesh.getClockFlip180());
+        if (alarms.isRinging()) ClockMode::getInstance().maybeRefresh(alarms.ringingName());
         bsp.update();
         checkLowBattery();
         if (bsp.hasPendingActivity() || !canSleep) {
@@ -278,6 +333,7 @@ static void handleLowPowerMode() {
             // Sleep exactly up to the next note (capped at the usual short slice).
             uint32_t slice = alarms.msToNextTone();
             if (slice == 0 || slice > BSP::STANDBY_SLEEP_MS) slice = BSP::STANDBY_SLEEP_MS;
+#if MONOMESH_HAS_LORA
             if (radioOn) {
                 // Same radio-mutex rule as the normal sleep path: never freeze the radio task mid-SPI.
                 if (mesh.waitRadioIdle(100) && mesh.lockRadio(200)) {
@@ -287,7 +343,9 @@ static void handleLowPowerMode() {
                 } else {
                     vTaskDelay(pdMS_TO_TICKS(10));
                 }
-            } else {
+            } else
+#endif
+            {
                 bsp.lowPowerLightSleep(slice);
             }
         }
@@ -305,7 +363,7 @@ static void handleLowPowerMode() {
     // branch, so while an alarm rings the same press dismisses instead of lighting.
     if (clockMode && !powerWake && (peekPressed || buttonDown)) {
         wake = false;
-        const uint8_t userFl = mesh.getFrontlight();
+        const uint8_t userFl = SettingsService::getInstance().getFrontlight();
         bsp.setFrontlight(userFl > 0 ? userFl : CLOCK_PEEK_BRIGHTNESS);
         s_clockLightUntil = millis() + CLOCK_PEEK_MS;
         if (s_clockLightUntil == 0) s_clockLightUntil = 1; // wrap-to-0 would leave the light on forever
@@ -336,23 +394,25 @@ static void handleLowPowerMode() {
         M5.BtnA.wasClicked();
         M5.BtnB.wasClicked();
 
-        bsp.exitLowPower(mesh.getFrontlight());
+        bsp.exitLowPower(SettingsService::getInstance().getFrontlight());
         s_btnDownUpdateAt = M5.BtnB.getUpdateMsec();
         s_btnDownDefaultGesture = false;
         MicRecorder::getInstance().handleButton(M5.BtnB.isPressed(), false);
         // The peek-light deadline must not survive the exit: re-entering within CLOCK_PEEK_MS would
         // otherwise "expire" a light nobody turned on and force the user's frontlight to 0.
         s_clockLightUntil = 0;
+#if MONOMESH_HAS_LORA
         mesh.resumeRadio();
         // The SD was remounted: persist here the nodes/messages collected while it was off
         mesh.requestNodePersist();
+#endif
         UIEngine::getInstance().requestFullRefresh();
         return;
     }
 
     // Clock face: no-op unless the RTC minute changed (with a full quality clean every 10 partials).
-    if (clockOn) {
-        ClockMode::getInstance().maybeRefresh(mesh.getClockLandscape(), mesh.getClockFlip180());
+    if (clockMode) {
+        ClockMode::getInstance().maybeRefresh();
     }
 
     // Battery protection runs here too: the clock alone draws next to nothing, but the listening
@@ -362,6 +422,7 @@ static void handleLowPowerMode() {
     // Process BSP timers (buzzer off, LED activity off) even in low power
     bsp.update();
 
+#if MONOMESH_HAS_LORA
     // Still work to do (frames queued by the radio task, or a CRITICAL broadcast pending)? Loop
     // again and process them before going back to sleep, so the notification beep fires right after
     // the packet arrives rather than up to one sleep period later.
@@ -369,12 +430,17 @@ static void handleLowPowerMode() {
         vTaskDelay(pdMS_TO_TICKS(5));
         return;
     }
+#endif
 
     // The Clock mode sleeps straight to the next minute boundary (radio parked, no FIFO to poll);
     // the listening modes keep the short 100 ms slice, because the SX1262 has a single frame buffer
     // and a longer slice would let a second packet overwrite the first one.
-    uint32_t requestMs = mode == BSP::PowerMode::Clock
-        ? ClockMode::getInstance().msToNextMinute(BSP::CLOCK_SLEEP_MS) : BSP::STANDBY_SLEEP_MS;
+    uint32_t requestMs = BSP::STANDBY_SLEEP_MS;
+    if (canSleep && mode == BSP::PowerMode::Clock) {
+        const int second = alarms.checkBeforeClockSleep();
+        if (alarms.isRinging()) return; // next iteration draws the banner and services the tone
+        requestMs = ClockMode::getInstance().msToNextMinute(second, BSP::CLOCK_SLEEP_MS);
+    }
     // While the peek light is on, wake often enough to switch it off on time: the clock mode would
     // otherwise sleep up to a minute and the frontlight would stay on far too long.
     if (clockLightOn && requestMs > CLOCK_PEEK_SLICE_MS) requestMs = CLOCK_PEEK_SLICE_MS;
@@ -398,6 +464,7 @@ static void handleLowPowerMode() {
         wakeCause = bsp.lowPowerLightSleep(requestMs, armButtonWake, armPm1Wake);
         sleptMs = millis() - before;
         slept = true;
+#if MONOMESH_HAS_LORA
     } else if (mesh.waitRadioIdle(100) && mesh.lockRadio(200)) {
         // The radio mutex is held across the sleep so the core-0 task cannot be frozen in the middle
         // of an SPI transaction (light sleep stalls the other core wherever it is).
@@ -410,6 +477,7 @@ static void handleLowPowerMode() {
         slept = true;
     } else {
         vTaskDelay(pdMS_TO_TICKS(10));
+#endif
     }
 
     if (!slept) return;
@@ -419,17 +487,21 @@ static void handleLowPowerMode() {
     // ESP_SLEEP_WAKEUP_GPIO (with gpio_wakeup_enable it left a level ISR storm). Count any cycle
     // that returned far too early or did not sleep at all. A GPIO wake is a real button press in the
     // clock modes (timer + button sources), not a phantom cycle.
-    const bool phantom = (wakeCause == ESP_SLEEP_WAKEUP_UNDEFINED || sleptMs < (requestMs / 2)) &&
-                         wakeCause != ESP_SLEEP_WAKEUP_GPIO &&
-                         !(radioOn && (mesh.hasQueuedFrames() || mesh.hasPendingRadioWork()));
+    bool phantom = (wakeCause == ESP_SLEEP_WAKEUP_UNDEFINED || sleptMs < (requestMs / 2)) &&
+                   wakeCause != ESP_SLEEP_WAKEUP_GPIO;
+#if MONOMESH_HAS_LORA
+    if (phantom && radioOn && (mesh.hasQueuedFrames() || mesh.hasPendingRadioWork())) phantom = false;
+#endif
     if (phantom) {
         if (++s_phantomWakes >= 8) {
             ESP_LOGE(TAG, "Low-power aborted after %u immediate wake cycles: returning to normal mode",
                      (unsigned)s_phantomWakes);
             s_phantomWakes = 0;
-            bsp.exitLowPower(mesh.getFrontlight());
+            bsp.exitLowPower(SettingsService::getInstance().getFrontlight());
+#if MONOMESH_HAS_LORA
             mesh.resumeRadio();
             mesh.requestNodePersist();
+#endif
             UIEngine::getInstance().requestFullRefresh();
         }
     } else {
@@ -444,19 +516,35 @@ void loop() {
         return;
     }
 
+#if MONOMESH_HAS_LORA
+    auto& adsb=AdsbService::getInstance();
+    adsb.loopPhase(AdsbLoopPhase::Loop);
+#endif
     ConnectivityService::getInstance().update();
     StorageManager::getInstance().updateSdCard();
+#if MONOMESH_HAS_LORA
+    adsb.update();
+#endif
     auto& ota = OtaService::getInstance();
     ota.update();
 
     // 0. Update Board Support Package (Buzzer, LEDs, GPS)
     BSP::getInstance().update();
+    if (BSP::getInstance().isLowPower()) return;
 
     // 1. Poll Touch digitizer (reads physical coordinates via getTouchPointRaw)
-    TouchManager::getInstance().update();
+#if MONOMESH_HAS_LORA
+    adsb.loopPhase(AdsbLoopPhase::Touch);
+#endif
+    auto& touch=TouchManager::getInstance();
+    touch.update();
+#if MONOMESH_HAS_LORA
+    if (touch.hasEvent()) adsb.noteInput(false);
+    adsb.loopPhase(AdsbLoopPhase::Controls);
 
     // 2. Poll LoRa Radio and Mesh packets
     MeshService::getInstance().update();
+#endif
 
     // 2b. Battery protection (warn on the status bar first, shut down at the cutoff)
     checkLowBattery();
@@ -464,8 +552,8 @@ void loop() {
     // 2c. Alarms: match the RTC and drive the ringtone. UIEngine turns isRinging() into the popup.
     AlarmService::getInstance().update();
 
-    // BtnA pages up or opens the quick menu. BtnB pages down or refreshes the
-    // panel, except while the MIC view is visible.
+    // Only short pagination clicks swap in landscape. Holds, alarm dismissal
+    // and the physical Mic button stay bound to the same hardware.
     auto& ui = UIEngine::getInstance();
     const bool micVisible = ui.isMicViewVisible();
     const bool alarmRinging = AlarmService::getInstance().isRinging();
@@ -476,14 +564,24 @@ void loop() {
         s_btnDownUpdateAt = downUpdateAt;
         // A gesture belongs to the screen where it started, even if a touch
         // changes apps while the physical button is still down.
-        if (btnDown.wasPressed()) s_btnDownDefaultGesture = !micVisible && !alarmRinging;
+        if (btnDown.wasPressed()) {
+            s_btnDownDefaultGesture = !micVisible && !alarmRinging;
+#if MONOMESH_HAS_LORA
+            s_btnDownAdsbGesture = ui.isAdsbViewVisible() && !alarmRinging;
+#endif
+        }
     }
     const bool downClicked = downUpdated && btnDown.wasClicked();
     const bool downHeld = downUpdated && btnDown.wasHold();
+#if MONOMESH_HAS_LORA
+    if (downClicked || downHeld || M5.BtnA.wasClicked() || M5.BtnA.wasHold()) adsb.noteInput(true);
+#endif
     const bool alarmStop = alarmRinging &&
                            (M5.BtnA.wasClicked() || M5.BtnA.wasHold() || downClicked || downHeld);
-    MicRecorder::getInstance().handleButton(btnDown.isPressed(),
-        micVisible && !alarmRinging && !ota.installing());
+    if (MicRecorder::getInstance().handleButton(btnDown.isPressed(),
+            micVisible && !alarmRinging && !ota.installing())) {
+        ui.scrollCurrentView(+1);
+    }
     if (alarmStop) {
         AlarmService::getInstance().dismiss();
     }
@@ -492,31 +590,46 @@ void loop() {
         ESP_LOGI(TAG, "BtnA held -> Opening Quick Menu");
         ui.openQuickMenu();
     } else if (!alarmStop && M5.BtnA.wasClicked()) {
-        bool moved = ui.scrollCurrentView(-1);
-        if (moved) ESP_LOGI(TAG, "BtnA clicked -> page up");
-        else ESP_LOGD(TAG, "BtnA clicked -> page up ignored (overlay open or first page)");
+        ui.scrollCurrentView(!micVisible && landscape() ? +1 : -1);
     }
 
     if (!alarmStop && !micVisible && s_btnDownDefaultGesture) {
         if (downHeld) {
-            ESP_LOGI(TAG, "BtnB held -> Manual Full Clear Anti-Ghosting");
-            EPDDriver::getInstance().fullClear();
-            ui.requestFullRefresh();
+#if MONOMESH_HAS_LORA
+            if (s_btnDownAdsbGesture) {
+                if (ui.isAdsbViewVisible()) {
+                    ESP_LOGI(TAG, "BtnB held -> Exit ADS-B");
+                    ui.exitAdsbView(); // request stop before any e-paper redraw
+                }
+            } else
+#endif
+            {
+                ESP_LOGI(TAG, "BtnB held -> Manual Full Clear Anti-Ghosting");
+                EPDDriver::getInstance().fullClear();
+                ui.requestFullRefresh();
+            }
         } else if (downClicked) {
-            ui.scrollCurrentView(+1);
+            ui.scrollCurrentView(landscape() ? -1 : +1);
         }
     }
-    if (downClicked || downHeld) s_btnDownDefaultGesture = false;
+    if (downClicked || downHeld) {
+        s_btnDownDefaultGesture = false;
+#if MONOMESH_HAS_LORA
+        s_btnDownAdsbGesture = false;
+#endif
+    }
 
     // 4. Physical Power Button Handling (PM1 PMIC). The configured action is one of the four
     // low-power modes: 0 = power off, 1 = standby, 2 = clock, 3 = standby+clock. While the alarm
     // rings the first click only stops it.
     if (BSP::getInstance().checkPowerButton()) {
+#if MONOMESH_HAS_LORA
+        adsb.noteInput(true);
+#endif
         if (AlarmService::getInstance().isRinging()) {
             AlarmService::getInstance().dismiss();
         } else if (!ota.installing() && !ota.bootVerificationPending()) {
-            MeshService::getInstance().saveConfig();
-            const uint8_t action = MeshService::getInstance().getPowerBtnAction();
+            const uint8_t action = SettingsService::getInstance().getPowerBtnAction();
             if (action == 0) {
                 ESP_LOGI(TAG, "Physical power button clicked -> Powering Off");
                 BSP::getInstance().powerOff("Power Off");
@@ -528,11 +641,20 @@ void loop() {
         }
     }
 
-    // 5. Update UI logic
+    // 5. Update UI logic and dispatch the completed touch.
+#if MONOMESH_HAS_LORA
+    adsb.loopPhase(AdsbLoopPhase::UiEvent);
+#endif
     ui.update();
 
-    // 6. Render active frame if dirty
+    // 6. Render active frame if dirty.
+#if MONOMESH_HAS_LORA
+    adsb.loopPhase(AdsbLoopPhase::Display);
+#endif
     ui.render();
+#if MONOMESH_HAS_LORA
+    adsb.loopPhase(AdsbLoopPhase::Idle);
+#endif
     ota.checkBootHealth();
 
     // Small yield for FreeRTOS tasks & watchdog
@@ -542,10 +664,15 @@ void loop() {
     static uint32_t s_lastHeartbeat = 0;
     if (Serial && (millis() - s_lastHeartbeat >= 10000)) {
         s_lastHeartbeat = millis();
+#if MONOMESH_HAS_LORA
         Serial.printf("[HEARTBEAT] Uptime: %lu s | Heap: %u B | PSRAM: %u B | Nodes: %u\n", 
             millis() / 1000, 
             (unsigned)ESP.getFreeHeap(), 
             (unsigned)ESP.getFreePsram(),
             (unsigned)MeshService::getInstance().getNodes().size());
+#else
+        Serial.printf("[HEARTBEAT] Lite | Uptime: %lu s | Heap: %u B | PSRAM: %u B\n",
+            millis() / 1000, (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
+#endif
     }
 }

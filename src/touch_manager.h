@@ -32,7 +32,7 @@ constexpr int TOUCH_EDGE_PX = 48;
 // Only inward swipes that start at an edge navigate back.
 inline bool isEdgeBackSwipe(const TouchEvent& ev) {
     return (ev.type == TouchEventType::SwipeRight && ev.startX <= TOUCH_EDGE_PX) ||
-           (ev.type == TouchEventType::SwipeLeft && ev.startX >= TOUCH_WIDTH - 1 - TOUCH_EDGE_PX);
+           (ev.type == TouchEventType::SwipeLeft && ev.startX >= M5.Display.width() - 1 - TOUCH_EDGE_PX);
 }
 
 class TouchManager {

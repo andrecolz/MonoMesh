@@ -14,18 +14,18 @@ namespace {
 constexpr int DISPLAY_H = 150;
 constexpr int EXPR_OFFSET = 20;   // small expression line, from top of display
 constexpr int VALUE_OFFSET = 101; // big current value / result, from top of display
-constexpr int VALUE_RIGHT = 448; // right edge of the value, leaving room for the caret
-constexpr int CARET_X = 454;
+int valueRight() { return landscape() ? 375 : 448; } // right edge of the value, leaving room for the caret
+
 constexpr int CARET_W = 3;
 constexpr int CARET_H = 40;
 
 // ---- keypad geometry ----
-constexpr int KEY_X = 14;
-constexpr int KEY_W = 107;
+int keyX() { return landscape() ? 406 : 14; }
+int keyWidth() { return (viewWidth() - keyX() - 14 - 24) / 4; }
 constexpr int KEY_BOTTOM_GAP = 10;
 constexpr int KEY_GAP = 8;
-constexpr int KEY_TOP_OFFSET = 164; // from the top of the display area
-constexpr int KEY_STEP_X = KEY_W + KEY_GAP; // 4 columns: 14 .. 466 like every list card
+int keypadOffset() { return landscape() ? 0 : 164; } // from the top of the display area
+int keyStep() { return keyWidth() + KEY_GAP; } // 4 columns: 14 .. 466 like every list card
 constexpr int KEY_ROWS = 5;
 constexpr int NUM_KEYS = 4 * KEY_ROWS;
 
@@ -61,12 +61,12 @@ bool isDigitChar(char c) {
 }
 
 int keyHeight() {
-    return (viewBottom() - viewBodyTop() - KEY_TOP_OFFSET - KEY_BOTTOM_GAP - (KEY_ROWS - 1) * KEY_GAP) / KEY_ROWS;
+    return (viewBottom() - viewBodyTop() - keypadOffset() - KEY_BOTTOM_GAP - (KEY_ROWS - 1) * KEY_GAP) / KEY_ROWS;
 }
 
 void keyRect(int index, int& x, int& y) {
-    x = KEY_X + (index % 4) * KEY_STEP_X;
-    y = viewBodyTop() + KEY_TOP_OFFSET + (index / 4) * (keyHeight() + KEY_GAP);
+    x = keyX() + (index % 4) * keyStep();
+    y = viewBodyTop() + keypadOffset() + (index / 4) * (keyHeight() + KEY_GAP);
 }
 
 // Backspace: pentagon outline with an X inside, like the reference keypad.
@@ -133,14 +133,14 @@ void ViewCalc::onEnter() {
 
 // ---------------------------------------------------------------- draw
 void ViewCalc::draw(M5GFX& gfx) {
-    gfx.fillRect(0, viewTop(), 480, viewHeight(), TFT_WHITE);
+    gfx.fillRect(0, viewTop(), viewWidth(), viewHeight(), TFT_WHITE);
     header(gfx, "CALC");
     drawDisplay(gfx);
     drawKeypad(gfx);
 }
 
 void ViewCalc::drawDisplay(M5GFX& gfx) {
-    gfx.fillRect(0, viewBodyTop(), 480, DISPLAY_H, TFT_WHITE);
+    gfx.fillRect(0, viewBodyTop(), valueRight() + 28, DISPLAY_H, TFT_WHITE);
 
     // Small line: the expression being typed, or the one that produced the shown result.
     const std::string& top = _showingResult ? _resultLine : _expr;
@@ -150,8 +150,8 @@ void ViewCalc::drawDisplay(M5GFX& gfx) {
         gfx.setTextDatum(textdatum_t::middle_right);
         gfx.setTextSize(2);
         // Long expression: show the tail that fits (the big line keeps the current number).
-        while (shown.size() > 1 && gfx.textWidth(shown.c_str()) > 448) shown.erase(0, 1);
-        gfx.drawString(shown.c_str(), 466, viewBodyTop() + EXPR_OFFSET);
+        while (shown.size() > 1 && gfx.textWidth(shown.c_str()) > valueRight()) shown.erase(0, 1);
+        gfx.drawString(shown.c_str(), valueRight() + 18, viewBodyTop() + EXPR_OFFSET);
     }
 
     // Big line: the number being typed (0 after an operator), or the result.
@@ -166,15 +166,15 @@ void ViewCalc::drawDisplay(M5GFX& gfx) {
     gfx.setTextDatum(textdatum_t::middle_right);
     float size = 6.0f;
     gfx.setTextSize(size);
-    while (size > 3.0f && gfx.textWidth(value.c_str()) > VALUE_RIGHT - 18) {
+    while (size > 3.0f && gfx.textWidth(value.c_str()) > valueRight() - 18) {
         size -= 0.5f;
         gfx.setTextSize(size);
     }
     const int valueY = viewBodyTop() + VALUE_OFFSET;
-    gfx.drawString(value.c_str(), VALUE_RIGHT, valueY);
+    gfx.drawString(value.c_str(), valueRight(), valueY);
 
     if (!_showingResult) {
-        gfx.fillRect(CARET_X, valueY - CARET_H / 2, CARET_W, CARET_H, TFT_BLACK);
+        gfx.fillRect(valueRight() + 6, valueY - CARET_H / 2, CARET_W, CARET_H, TFT_BLACK);
     }
 }
 
@@ -203,8 +203,8 @@ void ViewCalc::drawKeypad(M5GFX& gfx) {
                 break;
         }
 
-        card(gfx, x, y, KEY_W, keyHeight(), fill);
-        const int cx = x + KEY_W / 2;
+        card(gfx, x, y, keyWidth(), keyHeight(), fill);
+        const int cx = x + keyWidth() / 2;
         const int cy = y + keyHeight() / 2;
         switch (key.kind) {
             case KeyKind::Backspace:
@@ -229,7 +229,7 @@ void ViewCalc::drawKeypad(M5GFX& gfx) {
 // ---------------------------------------------------------------- refresh
 void ViewCalc::refreshDisplay() {
     drawDisplay(M5.Display);
-    EPDDriver::getInstance().flushRect(0, viewBodyTop(), 480, DISPLAY_H);
+    EPDDriver::getInstance().flushRect(0, viewBodyTop(), valueRight() + 28, DISPLAY_H);
     _lastKeyMs = millis();
     if (_partialsSinceSettle < 0xFFFF) ++_partialsSinceSettle;
     if (_partialsSinceSettle >= SETTLE_AFTER) _settlePending = true;
@@ -241,7 +241,7 @@ void ViewCalc::update() {
     if (_settlePending && (uint32_t)(millis() - _lastKeyMs) >= SETTLE_QUIET_MS) {
         _settlePending = false;
         _partialsSinceSettle = 0;
-        EPDDriver::getInstance().flushRectGrayscale(0, viewBodyTop(), 480, DISPLAY_H);
+        EPDDriver::getInstance().flushRectGrayscale(0, viewBodyTop(), valueRight() + 28, DISPLAY_H);
     }
 }
 
@@ -414,12 +414,29 @@ bool ViewCalc::handleTouch(const TouchEvent& ev) {
     for (int i = 0; i < NUM_KEYS; ++i) {
         int x = 0, y = 0;
         keyRect(i, x, y);
-        if (!inRect(ev, x, y, KEY_W, keyHeight())) continue;
+        if (!inRect(ev, x, y, keyWidth(), keyHeight())) continue;
         pressKey(i);
         refreshDisplay();
         return true;
     }
     return false;
+}
+
+void ViewCalc::onKey(Keyboard::Key key) {
+    auto text = key.italian();
+    if (text == "*") text = "x";
+    if (text == ",") text = ".";
+    if (text == "(" || text == ")") text = "()";
+    int index = -1;
+    if (key.code == 42) index = 1;
+    else if (key.code == 41 || key.code == 76 || text == "c") index = 0;
+    else if (key.code == 40 || key.code == 88 || text == "=") index = 19;
+    else for (int i = 0; i < NUM_KEYS; ++i)
+        if (KEYS[i].label && text == KEYS[i].label) index = i;
+    if (index >= 0) {
+        pressKey(index);
+        refreshDisplay();
+    }
 }
 
 } // namespace MonoMesh

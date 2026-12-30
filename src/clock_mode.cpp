@@ -3,7 +3,9 @@
 #include "clock_font_large.h"
 #include "clock_font_small.h"
 #include "epd_driver.h"
+#include "settings_service.h"
 #include "views/view_base.h" // sanitizeDisplayText() (shared with the views)
+#include <cmath>
 #include <esp_log.h>
 
 static constexpr const char* TAG = "MonoMesh-Clock";
@@ -55,19 +57,55 @@ ClockMode::Layout ClockMode::layoutFor(bool landscape) const {
     return l;
 }
 
-bool ClockMode::applyOrientation(bool landscape, bool flip180) {
+static bool applyOrientation(uint8_t rotation, bool landscape) {
     // Rotation 0..3 = portrait, landscape, portrait 180°, landscape 180°. The flip toggles the bit
     // that keeps the same aspect, so the fallback below can still rescue a swapped rotation table.
-    const uint8_t rot = (uint8_t)((landscape ? 1 : 0) | (flip180 ? 2 : 0));
-    M5.Display.setRotation(rot);
+    M5.Display.setRotation(rotation);
     if ((M5.Display.width() > M5.Display.height()) == landscape) return true;
     // The rotation table changed across M5GFX releases: try the mirrored mapping before giving up.
-    M5.Display.setRotation(rot ^ 2);
+    M5.Display.setRotation(rotation ^ 2);
     return (M5.Display.width() > M5.Display.height()) == landscape;
 }
 
-void ClockMode::drawFace(bool landscape, bool flip180, const char* banner) {
-    if (!applyOrientation(landscape, flip180)) {
+bool ClockMode::useAutoOrientation() const {
+    const auto mode = BSP::getInstance().getPowerMode();
+    return (mode == BSP::PowerMode::Clock || mode == BSP::PowerMode::StandbyClock) &&
+           SettingsService::getInstance().getClockAuto();
+}
+
+ClockMode::Rotation ClockMode::sampleOrientation() {
+    _lastOrientationCheckMs = millis();
+    float x, y, z;
+    if (!BSP::getInstance().readClockAcceleration(x, y, z)) return _rotation;
+
+    // Keep the last orientation when the device is nearly flat, moving, or between two edges.
+    const float gravitySquared = x * x + y * y + z * z;
+    if (gravitySquared < 0.8f * 0.8f || gravitySquared > 1.2f * 1.2f) return _rotation;
+    const float ax = std::fabs(x);
+    const float ay = std::fabs(y);
+    // The PaperMono PCB marks +X toward the USB-C edge and +Y toward the buttons.
+    // In display rotation 0 these point down and left. At rest acceleration points away from gravity.
+    if (ax >= 0.25f && ax >= ay * 1.25f) return x < 0 ? Rotation::Portrait : Rotation::Portrait180;
+    if (ay >= 0.25f && ay >= ax * 1.25f) return y < 0 ? Rotation::Landscape : Rotation::Landscape180;
+    return _rotation;
+}
+
+void ClockMode::drawFace(const char* banner) {
+    const auto& settings = SettingsService::getInstance();
+    const auto fixed = static_cast<Rotation>((settings.getClockLandscape() ? 1 : 0) |
+                                             (settings.getClockFlip180() ? 2 : 0));
+    const Rotation rotation = useAutoOrientation() ? sampleOrientation() : fixed;
+    int hh = 0, mm = 0, ss = 0;
+    auto& bsp = BSP::getInstance();
+    bsp.getRtcTime(hh, mm, ss);
+    drawFace(rotation, hh, mm, bsp.isRtcValid(), banner);
+}
+
+void ClockMode::drawFace(Rotation rotation, int hh, int mm, bool valid, const char* banner) {
+    const uint8_t panelRotation = static_cast<uint8_t>(rotation);
+    bool landscape = (panelRotation & 1) != 0;
+    const bool flip180 = (panelRotation & 2) != 0;
+    if (!applyOrientation(panelRotation, landscape)) {
         // The rotation table refused the requested aspect: use the face that matches what the panel
         // actually reports instead of centring a 709 px landscape face on a 480 px canvas.
         landscape = (M5.Display.width() > M5.Display.height());
@@ -75,10 +113,6 @@ void ClockMode::drawFace(bool landscape, bool flip180, const char* banner) {
                  landscape ? "landscape" : "portrait");
     }
     Layout l = layoutFor(landscape);
-
-    int hh = 0, mm = 0, ss = 0;
-    BSP::getInstance().getRtcTime(hh, mm, ss);
-    const bool valid = BSP::getInstance().isRtcValid();
 
     M5.Display.setEpdMode(m5gfx::epd_mode_t::epd_quality);
     M5.Display.fillScreen(TFT_WHITE);
@@ -104,6 +138,7 @@ void ClockMode::drawFace(bool landscape, bool flip180, const char* banner) {
     M5.Display.display();
     M5.Display.waitDisplay();
 
+    _rotation = rotation;
     _lastValid = valid;
     _lastHour = valid ? (int16_t)hh : -1;
     _lastMinute = valid ? (int16_t)mm : -1;
@@ -201,21 +236,21 @@ void ClockMode::refreshRegion(const Layout& l, bool hourChanged, bool minuteChan
     EPDDriver::getInstance().flushRect(x, y, w, h);
 }
 
-void ClockMode::maybeRefresh(bool landscape, bool flip180) {
+void ClockMode::maybeRefresh(const char* banner) {
     int hh = 0, mm = 0, ss = 0;
     BSP::getInstance().getRtcTime(hh, mm, ss);
     const bool valid = BSP::getInstance().isRtcValid();
 
-    if (!valid) {
-        if (!_lastValid) return; // already showing --:--
-        drawFace(landscape, flip180); // RTC lost its time: redraw as --:--
+    const bool timeChanged = valid && (hh != _lastHour || mm != _lastMinute);
+    Rotation rotation = _rotation;
+    if (useAutoOrientation() && (timeChanged || (!valid && millis() - _lastOrientationCheckMs >= 60000))) {
+        rotation = sampleOrientation();
+    }
+    if (rotation != _rotation || valid != _lastValid) {
+        drawFace(rotation, hh, mm, valid, banner);
         return;
     }
-    if (!_lastValid) {
-        drawFace(landscape, flip180); // first valid time since entering the mode
-        return;
-    }
-    if (hh == _lastHour && mm == _lastMinute) return;
+    if (!timeChanged) return;
 
     const bool hourChanged = (hh != _lastHour);
     const bool minuteChanged = (mm != _lastMinute);
@@ -228,9 +263,8 @@ void ClockMode::maybeRefresh(bool landscape, bool flip180) {
     refreshRegion(l, hourChanged, minuteChanged);
 }
 
-uint32_t ClockMode::msToNextMinute(uint32_t maxSliceMs) const {
-    int hh = 0, mm = 0, ss = 0;
-    BSP::getInstance().getRtcTime(hh, mm, ss);
+uint32_t ClockMode::msToNextMinute(int ss, uint32_t maxSliceMs) const {
+    if (ss < 0 || ss > 59) ss = 59; // retry within one second on an invalid RTC
     // The RTC second and millis() are not synchronized, so the estimate can be off by ~1 s: it only
     // aims the last slice at the boundary, the minute change itself is detected by reading the RTC.
     const uint32_t msIntoSecond = millis() % 1000UL;

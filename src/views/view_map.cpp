@@ -1,6 +1,9 @@
+#include "../settings_service.h"
 #include "view_map.h"
 #include "view_base.h" // sanitizeDisplayText(): mesh names and container strings are untrusted
+#if MONOMESH_HAS_LORA
 #include "../mesh_service.h"
+#endif
 #include "../ui_engine.h"
 #include "../storage_manager.h"
 #include "../bsp_papermono.h"
@@ -174,20 +177,20 @@ ViewMap::~ViewMap() {
 
 bool ViewMap::ensureCanvas() {
     const int height = cardY() - mapTop();
-    if (_canvasReady && canvasHeight() == height) return true;
+    if (_canvasReady && _canvas.width() == viewWidth() && canvasHeight() == height) return true;
     releaseCanvas();
     _canvas.setPsram(true);
     // Greyscale, not RGB332: the tile blitter writes 8-bit grey values straight
     // into the buffer and the panel expects exactly those values.
     _canvas.setColorDepth(lgfx::grayscale_8bit);
-    if (!_canvas.createSprite(480, height)) {
-        ESP_LOGE("ViewMap", "map canvas not allocated in PSRAM (%d KB)", (480 * height) / 1024);
+    if (!_canvas.createSprite(viewWidth(), height)) {
+        ESP_LOGE("ViewMap", "map canvas not allocated in PSRAM (%d KB)", (viewWidth() * height) / 1024);
         return false;
     }
     _canvas.fillSprite(TFT_WHITE);
     _canvas.setTextWrap(false);
     _canvasReady = true;
-    ESP_LOGI("ViewMap", "map canvas %dx%d in PSRAM (%d KB)", 480, height, (480 * height) / 1024);
+    ESP_LOGI("ViewMap", "map canvas %dx%d in PSRAM (%d KB)", viewWidth(), height, (viewWidth() * height) / 1024);
     return true;
 }
 
@@ -283,6 +286,7 @@ void ViewMap::onEnter() {
 // "VIEW ON MAP" from the node list: centre on that node, at the requested zoom when the card really
 // has that level here (otherwise the closest one that does).
 void ViewMap::applyPendingFocus() {
+#if MONOMESH_HAS_LORA
     if (s_focusNodeNum == 0) return;
     const MeshNode* n = MeshService::getInstance().findNode(s_focusNodeNum);
     // The node coordinates come from the mesh and its zoom from another view: both must be sane
@@ -305,6 +309,7 @@ void ViewMap::applyPendingFocus() {
     }
     s_focusNodeNum = 0;
     s_focusZoom = 0;
+#endif
 }
 
 void ViewMap::update() {
@@ -368,7 +373,7 @@ void ViewMap::settleGrayscale() {
     // The info card is outside the canvas and carries live radio metrics: it
     // used to be refreshed by the settle recompose, so refresh it here too.
     drawInfoCard(M5.Display);
-    EPDDriver::getInstance().flushRectGrayscale(0, viewTop(), 480, viewHeight());
+    EPDDriver::getInstance().flushRectGrayscale(0, viewTop(), viewWidth(), viewHeight());
 }
 
 void ViewMap::requestFastRedraw(uint32_t settleMs) {
@@ -385,17 +390,17 @@ void ViewMap::publishRect(int canvasY0, int canvasY1, bool grayscale) {
     canvasY0 = std::max(0, canvasY0);
     canvasY1 = std::min(canvasHeight(), canvasY1);
     if (canvasY0 >= canvasY1) return;
-    const uint8_t* buf = (const uint8_t*)_canvas.getBuffer() + (size_t)canvasY0 * 480;
+    const uint8_t* buf = (const uint8_t*)_canvas.getBuffer() + (size_t)canvasY0 * viewWidth();
     const int screenY = mapTop() + canvasY0;
     const int height = canvasY1 - canvasY0;
-    M5.Display.pushImage(0, screenY, 480, height, (const lgfx::grayscale_t*)buf);
+    M5.Display.pushImage(0, screenY, viewWidth(), height, (const lgfx::grayscale_t*)buf);
     _canvasPushed = true;
     drawFixedOverlays(M5.Display);   // screen-fixed UI stays put across pans
     if (grayscale) {
-        EPDDriver::getInstance().flushRectGrayscale(0, screenY, 480, height);
+        EPDDriver::getInstance().flushRectGrayscale(0, screenY, viewWidth(), height);
     } else {
         // countPartial=false: dragging must never trigger an anti-ghosting full clear mid-gesture
-        EPDDriver::getInstance().flushRect(0, screenY, 480, height, false);
+        EPDDriver::getInstance().flushRect(0, screenY, viewWidth(), height, false);
     }
 }
 
@@ -404,23 +409,23 @@ void ViewMap::scrollCanvas(int dx, int dy) {
     uint8_t* buf = (uint8_t*)_canvas.getBuffer();
     const int height = canvasHeight();
     if (dy > 0) {
-        memmove(buf + (size_t)dy * 480, buf, (size_t)(height - dy) * 480);
-        memset(buf, 0xFF, (size_t)dy * 480);
+        memmove(buf + (size_t)dy * viewWidth(), buf, (size_t)(height - dy) * viewWidth());
+        memset(buf, 0xFF, (size_t)dy * viewWidth());
     } else if (dy < 0) {
         const int ady = -dy;
-        memmove(buf, buf + (size_t)ady * 480, (size_t)(height - ady) * 480);
-        memset(buf + (size_t)(height - ady) * 480, 0xFF, (size_t)ady * 480);
+        memmove(buf, buf + (size_t)ady * viewWidth(), (size_t)(height - ady) * viewWidth());
+        memset(buf + (size_t)(height - ady) * viewWidth(), 0xFF, (size_t)ady * viewWidth());
     }
     if (dx != 0) {
         for (int y = 0; y < height; ++y) {
-            uint8_t* row = buf + (size_t)y * 480;
+            uint8_t* row = buf + (size_t)y * viewWidth();
             if (dx > 0) {
-                memmove(row + dx, row, (size_t)(480 - dx));
+                memmove(row + dx, row, (size_t)(viewWidth() - dx));
                 memset(row, 0xFF, (size_t)dx);
             } else {
                 const int adx = -dx;
-                memmove(row, row + adx, (size_t)(480 - adx));
-                memset(row + (480 - adx), 0xFF, (size_t)adx);
+                memmove(row, row + adx, (size_t)(viewWidth() - adx));
+                memset(row + (viewWidth() - adx), 0xFF, (size_t)adx);
             }
         }
     }
@@ -429,17 +434,17 @@ void ViewMap::scrollCanvas(int dx, int dy) {
 void ViewMap::renderFull(bool grayscale) {
     if (!ensureCanvas()) return;
     drawHeader(M5.Display);
-    composeScene(0, 0, 480, canvasHeight());
-    M5.Display.pushImage(0, mapTop(), 480, canvasHeight(), (const lgfx::grayscale_t*)_canvas.getBuffer());
+    composeScene(0, 0, viewWidth(), canvasHeight());
+    M5.Display.pushImage(0, mapTop(), viewWidth(), canvasHeight(), (const lgfx::grayscale_t*)_canvas.getBuffer());
     _canvasPushed = true;
     drawFixedOverlays(M5.Display);
     drawInfoCard(M5.Display); // below the map area, outside the canvas
     // The header carries the zoom level, so it is repainted together with the map and both go out in
     // the same panel update across the view area.
     if (grayscale) {
-        EPDDriver::getInstance().flushRectGrayscale(0, viewTop(), 480, viewHeight());
+        EPDDriver::getInstance().flushRectGrayscale(0, viewTop(), viewWidth(), viewHeight());
     } else {
-        EPDDriver::getInstance().flushRect(0, viewTop(), 480, viewHeight(), false);
+        EPDDriver::getInstance().flushRect(0, viewTop(), viewWidth(), viewHeight(), false);
     }
     _needsSettle = false;
 }
@@ -763,13 +768,13 @@ bool ViewMap::loadOverzoom(int slot, MapPack& pack, bool primary, int z, int x, 
 void ViewMap::blitSlot(int slot, int canvasX, int canvasY) {
     if (!_canvasReady) return;
     const TileSlot& s = _tileCache[slot];
-    const bool dark = MeshService::getInstance().getMapDarkTheme();
+    const bool dark = SettingsService::getInstance().getMapDarkTheme();
     switch (s.state) {
         case SLOT_PACKED: {
             const int bits = _pack.selectedBits();
             const int srcW = _pack.tilePx();
             const int srcRowBytes = srcW * bits / 8;
-            const int dx0 = std::max(0, canvasX), dx1 = std::min(480, canvasX + srcW);
+            const int dx0 = std::max(0, canvasX), dx1 = std::min(viewWidth(), canvasX + srcW);
             const int dy0 = std::max(0, canvasY), dy1 = std::min(canvasHeight(), canvasY + srcW);
             if (dx0 >= dx1 || dy0 >= dy1) return;
             uint8_t* buf = (uint8_t*)_canvas.getBuffer();
@@ -777,7 +782,7 @@ void ViewMap::blitSlot(int slot, int canvasX, int canvasY) {
                 const uint8_t* lut = expandTable1(dark);
                 for (int y = dy0; y < dy1; ++y) {
                     const uint8_t* src = s.data + (size_t)(y - canvasY) * srcRowBytes;
-                    uint8_t* dst = buf + (size_t)y * 480 + dx0;
+                    uint8_t* dst = buf + (size_t)y * viewWidth() + dx0;
                     int p = dx0 - canvasX;
                     const int n = dx1 - dx0;
                     int i = 0;
@@ -789,7 +794,7 @@ void ViewMap::blitSlot(int slot, int canvasX, int canvasY) {
                 const uint8_t* lut = expandTable2(dark);
                 for (int y = dy0; y < dy1; ++y) {
                     const uint8_t* src = s.data + (size_t)(y - canvasY) * srcRowBytes;
-                    uint8_t* dst = buf + (size_t)y * 480 + dx0;
+                    uint8_t* dst = buf + (size_t)y * viewWidth() + dx0;
                     int p = dx0 - canvasX;
                     const int n = dx1 - dx0;
                     int i = 0;
@@ -806,7 +811,7 @@ void ViewMap::blitSlot(int slot, int canvasX, int canvasY) {
             const int scale = 1 << s.overzoom;
             const int srcPx = s.srcPx ? s.srcPx : TILE_PX;
             const int srcRowBytes = srcPx * s.srcBits / 8;
-            const int dx0 = std::max(0, canvasX), dx1 = std::min(480, canvasX + TILE_PX);
+            const int dx0 = std::max(0, canvasX), dx1 = std::min(viewWidth(), canvasX + TILE_PX);
             const int dy0 = std::max(0, canvasY), dy1 = std::min(canvasHeight(), canvasY + TILE_PX);
             if (dx0 >= dx1 || dy0 >= dy1 || !s.data) return;
             uint8_t* buf = (uint8_t*)_canvas.getBuffer();
@@ -821,7 +826,7 @@ void ViewMap::blitSlot(int slot, int canvasX, int canvasY) {
                 for (int y = dy0; y < dy1; ++y) {
                     const int sy = qy + (y - canvasY) / scale;
                     const uint8_t* src = s.data + (size_t)sy * srcRowBytes;
-                    uint8_t* dst = buf + (size_t)y * 480;
+                    uint8_t* dst = buf + (size_t)y * viewWidth();
                     const bool dot_row = (y & 1) == 0;
                     for (int x = dx0; x < dx1; ++x) {
                         const int sx = qx + (x - canvasX) / scale;
@@ -834,7 +839,7 @@ void ViewMap::blitSlot(int slot, int canvasX, int canvasY) {
                 for (int y = dy0; y < dy1; ++y) {
                     const int sy = qy + (y - canvasY) / scale;
                     const uint8_t* src = s.data + (size_t)sy * srcRowBytes;
-                    uint8_t* dst = buf + (size_t)y * 480;
+                    uint8_t* dst = buf + (size_t)y * viewWidth();
                     for (int x = dx0; x < dx1; ++x) {
                         const int sx = qx + (x - canvasX) / scale;
                         dst[x] = lut[((size_t)src[sx >> 3] << 3) + (sx & 7)];
@@ -845,7 +850,7 @@ void ViewMap::blitSlot(int slot, int canvasX, int canvasY) {
                 for (int y = dy0; y < dy1; ++y) {
                     const int sy = qy + (y - canvasY) / scale;
                     const uint8_t* src = s.data + (size_t)sy * srcRowBytes;
-                    uint8_t* dst = buf + (size_t)y * 480;
+                    uint8_t* dst = buf + (size_t)y * viewWidth();
                     for (int x = dx0; x < dx1; ++x) {
                         const int sx = qx + (x - canvasX) / scale;
                         dst[x] = lut[((size_t)src[sx >> 2] << 2) + (sx & 3)];
@@ -875,12 +880,12 @@ void ViewMap::blitSlot(int slot, int canvasX, int canvasY) {
                 // All-land basemap tile: the same 25% base pattern, screen-aligned.
                 const uint8_t ink = dark ? 255 : 0;
                 const uint8_t bg = dark ? 0 : 255;
-                const int bx0 = std::max(0, canvasX), bx1 = std::min(480, canvasX + TILE_PX);
+                const int bx0 = std::max(0, canvasX), bx1 = std::min(viewWidth(), canvasX + TILE_PX);
                 const int by0 = std::max(0, canvasY), by1 = std::min(canvasHeight(), canvasY + TILE_PX);
                 if (bx0 >= bx1 || by0 >= by1) return;
                 uint8_t* buf = (uint8_t*)_canvas.getBuffer();
                 for (int y = by0; y < by1; ++y) {
-                    uint8_t* dst = buf + (size_t)y * 480;
+                    uint8_t* dst = buf + (size_t)y * viewWidth();
                     const bool dot_row = (y & 1) == 0;
                     for (int x = bx0; x < bx1; ++x) {
                         dst[x] = (dot_row && (x & 1) == 0) ? ink : bg;
@@ -1115,6 +1120,7 @@ void ViewMap::saveView(bool force) {
 }
 
 bool ViewMap::centerOnNode() {
+#if MONOMESH_HAS_LORA
     const auto& nodes = MeshService::getInstance().getNodes();
     const uint32_t local = MeshService::getInstance().getLocalNodeNum();
     for (const auto& n : nodes) {
@@ -1126,6 +1132,9 @@ bool ViewMap::centerOnNode() {
         }
     }
     return false;
+#else
+    return false;
+#endif
 }
 
 // ---------------------------------------------------------------- geo
@@ -1276,14 +1285,14 @@ bool ViewMap::scrollPage(int8_t direction) {
 }
 
 void ViewMap::panBy(int dx, int dy) {
-    if ((dx == 0 && dy == 0) || !_canvasReady) return;
+    if ((dx == 0 && dy == 0) || !_canvasReady || _canvas.width() != viewWidth()) return;
     const uint32_t tPan = millis();
     const bool logPan = (uint32_t)(tPan - _lastPanLogMs) > 500;
     const uint32_t readsBefore = _statTileReads;
     const int height = canvasHeight();
     // A very fast flick can report a delta bigger than the viewport: clamp it so the
     // canvas shift stays a valid (if partial) translation.
-    dx = std::max(-(480 - 1), std::min(480 - 1, dx));
+    dx = std::max(-(viewWidth() - 1), std::min(viewWidth() - 1, dx));
     dy = std::max(1 - height, std::min(height - 1, dy));
     const double latRad = _centerLat * DEG2RAD;
     const double mpp = metersPerPixel();
@@ -1304,14 +1313,14 @@ void ViewMap::panBy(int dx, int dy) {
 
     const int aw = abs(dx), ah = abs(dy);
     if (aw > 0) {
-        const int x0 = dx > 0 ? 0 : 480 - aw;
-        const int x1 = dx > 0 ? aw : 480;
+        const int x0 = dx > 0 ? 0 : viewWidth() - aw;
+        const int x1 = dx > 0 ? aw : viewWidth();
         composeScene(x0, 0, x1, height);
     }
     if (ah > 0) {
         const int y0 = dy > 0 ? 0 : height - ah;
         const int y1 = dy > 0 ? ah : height;
-        composeScene(0, y0, 480, y1);
+        composeScene(0, y0, viewWidth(), y1);
     }
     const uint32_t composeMs = millis() - tPan;
     // The whole viewport must be republished. The e-paper keeps the image it was
@@ -1359,10 +1368,10 @@ void ViewMap::composeScene(int x0, int y0, int x1, int y1) {
     _canvasPushed = false;
     x0 = std::max(0, x0);
     y0 = std::max(0, y0);
-    x1 = std::min(480, x1);
+    x1 = std::min(viewWidth(), x1);
     y1 = std::min(canvasHeight(), y1);
     if (x0 >= x1 || y0 >= y1) return;
-    const bool full = (x0 == 0 && y0 == 0 && x1 == 480 && y1 == canvasHeight());
+    const bool full = (x0 == 0 && y0 == 0 && x1 == viewWidth() && y1 == canvasHeight());
     // Last-resort guard: a zoom outside the Mercator range (corrupt NVS/container) would make the
     // tile index arithmetic ("1 << _zoomLevel") undefined. The entry points validate it already.
     if (_zoomLevel < ZOOM_MIN || _zoomLevel > ZOOM_MAX) return;
@@ -1382,8 +1391,8 @@ void ViewMap::composeScene(int x0, int y0, int x1, int y1) {
     latLonToTile(_centerLat, _centerLon, _zoomLevel, tileX, tileY);
 
     // Tile range that really covers the viewport.
-    const int tx0 = (int)floor(tileX - (double)MAP_CX / TILE_SIZE);
-    const int tx1 = (int)floor(tileX + (double)(480 - MAP_CX) / TILE_SIZE);
+    const int tx0 = (int)floor(tileX - (double)mapCenterX() / TILE_SIZE);
+    const int tx1 = (int)floor(tileX + (double)(viewWidth() - mapCenterX()) / TILE_SIZE);
     const int centerY = canvasCenterY();
     const int ty0 = (int)floor(tileY - (double)centerY / TILE_SIZE);
     const int ty1 = (int)floor(tileY + (double)(canvasHeight() - 1 - centerY) / TILE_SIZE);
@@ -1393,9 +1402,9 @@ void ViewMap::composeScene(int x0, int y0, int x1, int y1) {
         // Vector bands: the shared rasteriser draws layers + labels straight
         // into the clip rect (strip repaints after a pan are cheap by design).
         double south, west, north, east;
-        tileToLatLon(tileX + (x0 - 240.0) / TILE_SIZE,
+        tileToLatLon(tileX + (x0 - mapCenterX()) / TILE_SIZE,
                      tileY + (y1 - canvasHeight() / 2.0) / TILE_SIZE, _zoomLevel, south, west);
-        tileToLatLon(tileX + (x1 - 240.0) / TILE_SIZE,
+        tileToLatLon(tileX + (x1 - mapCenterX()) / TILE_SIZE,
                      tileY + (y0 - canvasHeight() / 2.0) / TILE_SIZE, _zoomLevel, north, east);
         const auto* map = _vector.map();
         if (north * 1e7 >= map->bbox_e7[0] && south * 1e7 <= map->bbox_e7[2] &&
@@ -1407,9 +1416,9 @@ void ViewMap::composeScene(int x0, int y0, int x1, int y1) {
         if (ty < 0 || ty >= maxTile) continue;
         for (int tx = tx0; tx <= tx1; ++tx) {
             if (tx < 0 || tx >= maxTile) continue;
-            const int sx = MAP_CX + (int)lround((tx - tileX) * TILE_SIZE);
+            const int sx = mapCenterX() + (int)lround((tx - tileX) * TILE_SIZE);
             const int sy = centerY + (int)lround((ty - tileY) * TILE_SIZE);
-            if (sx >= 480 || sy >= canvasHeight() || sx + TILE_PX <= 0 || sy + TILE_PX <= 0) continue;
+            if (sx >= viewWidth() || sy >= canvasHeight() || sx + TILE_PX <= 0 || sy + TILE_PX <= 0) continue;
             const int slot = acquireTileSlot(_zoomLevel, tx, ty);
             if (slot < 0) continue;
             blitSlot(slot, sx, sy);
@@ -1420,8 +1429,10 @@ void ViewMap::composeScene(int x0, int y0, int x1, int y1) {
 
     // The scale bar and the action buttons are screen fixed and live on the
     // display (drawFixedOverlays), not in this scrollable canvas.
+#if MONOMESH_HAS_LORA
     drawNodes(latRad, mpp);
     drawWaypoints(latRad, mpp);
+#endif
 
     // Hint when there is really nothing to show. Only painted on a full compose: a
     // strip repaint must not re-draw a message that belongs to a different area.
@@ -1442,7 +1453,7 @@ void ViewMap::composeScene(int x0, int y0, int x1, int y1) {
         _canvas.setTextColor(TFT_BLACK, TFT_WHITE);
         _canvas.setTextDatum(textdatum_t::top_center);
         _canvas.setTextSize(1);
-        _canvas.drawString(hint, MAP_CX, 6);
+        _canvas.drawString(hint, mapCenterX(), 6);
     }
     _canvas.clearClipRect();
     if (full) {
@@ -1473,9 +1484,9 @@ bool ViewMap::composeVectorScene(int x0, int y0, int x1, int y1) {
 
     mm_canvas canvas;
     canvas.pixels = (uint8_t*)_canvas.getBuffer();
-    canvas.width = 480;
+    canvas.width = viewWidth();
     canvas.height = canvasHeight();
-    canvas.stride = 480;
+    canvas.stride = viewWidth();
     // The clip rect is the repaint region: a full compose covers the entire canvas and a
     // pan strip is one narrow band (plan D5)
     canvas.clip.x0 = (int32_t)x0 * MM_FP_ONE;
@@ -1489,7 +1500,7 @@ bool ViewMap::composeVectorScene(int x0, int y0, int x1, int y1) {
 
     // Map layers only in the clip rect; the theme inversion goes through the
     // same fg/bg inversion the LUT applies to raster tiles.
-    const bool dark = MeshService::getInstance().getMapDarkTheme();
+    const bool dark = SettingsService::getInstance().getMapDarkTheme();
     mm_theme theme;
     theme.fg = dark ? 255 : 0;
     theme.bg = dark ? 0 : 255;
@@ -1503,12 +1514,12 @@ bool ViewMap::composeVectorScene(int x0, int y0, int x1, int y1) {
     view.z = _zoomLevel;
     view.cx = (_centerLon + 180.0) / 360.0 * n2 * TILE_SIZE;
     view.cy = (1.0 - asinh(tan(_centerLat * DEG2RAD)) / M_PI) / 2.0 * n2 * TILE_SIZE;
-    view.width = 480;
+    view.width = viewWidth();
     view.height = canvasHeight();
 
     // Full frames rebuild the label layout; a pan strip only redraws the cached
     // set shifted (plan D5 hysteresis: no label pop mid-gesture).
-    const bool fullFrame = (x0 == 0 && y0 == 0 && x1 == 480 && y1 == canvasHeight());
+    const bool fullFrame = (x0 == 0 && y0 == 0 && x1 == viewWidth() && y1 == canvasHeight());
     const uint32_t rebuildsBefore = _labelCache.rebuilds;
     const uint32_t fillsBefore = _vector.windowFills();
     if (mm_render_view_cached_ex(_vector.map(), _vector.chunks(), &view, &canvas, &theme,
@@ -1565,7 +1576,7 @@ bool ViewMap::handleTouch(const TouchEvent& ev) {
             return true;
         }
 
-        if (isTap && ev.startX >= FAB_X && ev.startX <= FAB_X + FAB_W) {
+        if (isTap && ev.startX >= fabX() && ev.startX <= fabX() + FAB_W) {
             if (ev.startY >= locationButtonY() && ev.startY <= locationButtonY() + FAB_H) {
                 // "My location": where I am, or - if unknown - where the maps are
                 if (!centerOnNode()) centerOnAvailableTiles();
@@ -1575,6 +1586,7 @@ bool ViewMap::handleTouch(const TouchEvent& ev) {
                 saveView(true);
                 return true;
             }
+#if MONOMESH_HAS_LORA
             if (ev.startY >= pinButtonY() && ev.startY <= pinButtonY() + FAB_H) {
                 MeshService::getInstance().updateLocalPosition(_centerLat, _centerLon, 0);
                 MeshService::getInstance().broadcastPosition();
@@ -1584,8 +1596,10 @@ bool ViewMap::handleTouch(const TouchEvent& ev) {
                 saveView(true);
                 return true;
             }
+#endif
         }
 
+#if MONOMESH_HAS_LORA
         if (isTap && ev.startY >= cardY() && ev.startY <= cardY() + CARD_H) {
             const auto& nodes = MeshService::getInstance().getNodes();
             if (!nodes.empty()) {
@@ -1606,6 +1620,7 @@ bool ViewMap::handleTouch(const TouchEvent& ev) {
                 return true;
             }
         }
+#endif
     }
 
     // Drag: incremental panning while the finger moves (both axes, no more 80 px jumps).
@@ -1671,10 +1686,10 @@ bool ViewMap::handleTouch(const TouchEvent& ev) {
 void ViewMap::draw(M5GFX& gfx) {
     if (!ensureCanvas()) return;
     drawHeader(gfx);
-    composeScene(0, 0, 480, canvasHeight());
+    composeScene(0, 0, viewWidth(), canvasHeight());
     // Put the composed map into the panel frame buffer: the full-screen refresh that
     // follows draw() sends it together with the rest of the UI.
-    M5.Display.pushImage(0, mapTop(), 480, canvasHeight(), (const lgfx::grayscale_t*)_canvas.getBuffer());
+    M5.Display.pushImage(0, mapTop(), viewWidth(), canvasHeight(), (const lgfx::grayscale_t*)_canvas.getBuffer());
     _canvasPushed = true;
     // Screen-fixed UI is drawn on the display after the push, never in the
     // scrollable canvas (see drawFixedOverlays).
@@ -1702,18 +1717,18 @@ void ViewMap::drawHeader(M5GFX& gfx) {
     char coords[40];
     snprintf(coords, sizeof(coords), "%.4f, %.4f", _centerLat, _centerLon);
     gfx.setTextDatum(textdatum_t::middle_right);
-    gfx.drawString(coords, 466, top + VIEW_HEADER_HEIGHT / 2);
+    gfx.drawString(coords, viewWidth() - 14, top + VIEW_HEADER_HEIGHT / 2);
 }
 
 void ViewMap::drawGrid(bool withCrosshair) {
     const int bottom = canvasHeight() - 1;
-    for (int x = 40; x < 480; x += 80) _canvas.drawFastVLine(x, 1, bottom, TFT_LIGHTGRAY);
-    for (int y = 22; y < bottom; y += 80) _canvas.drawFastHLine(0, y, 480, TFT_LIGHTGRAY);
+    for (int x = 40; x < viewWidth(); x += 80) _canvas.drawFastVLine(x, 1, bottom, TFT_LIGHTGRAY);
+    for (int y = 22; y < bottom; y += 80) _canvas.drawFastHLine(0, y, viewWidth(), TFT_LIGHTGRAY);
 
     if (!withCrosshair) return;
-    _canvas.drawFastHLine(MAP_CX - 15, canvasCenterY(), 31, TFT_BLACK);
-    _canvas.drawFastVLine(MAP_CX, canvasCenterY() - 15, 31, TFT_BLACK);
-    _canvas.drawCircle(MAP_CX, canvasCenterY(), 8, TFT_BLACK);
+    _canvas.drawFastHLine(mapCenterX() - 15, canvasCenterY(), 31, TFT_BLACK);
+    _canvas.drawFastVLine(mapCenterX(), canvasCenterY() - 15, 31, TFT_BLACK);
+    _canvas.drawCircle(mapCenterX(), canvasCenterY(), 8, TFT_BLACK);
 }
 
 void ViewMap::drawScaleBar(lgfx::LGFXBase& gfx) {
@@ -1732,6 +1747,7 @@ void ViewMap::drawScaleBar(lgfx::LGFXBase& gfx) {
     gfx.drawString(scaleStr, 70, y - 6);
 }
 
+#if MONOMESH_HAS_LORA
 void ViewMap::drawNodes(double latRad, double mpp) {
     const auto& nodes = MeshService::getInstance().getNodes();
     const uint32_t local = MeshService::getInstance().getLocalNodeNum();
@@ -1740,7 +1756,7 @@ void ViewMap::drawNodes(double latRad, double mpp) {
         if (!n.hasPosition || (n.lat == 0.0 && n.lon == 0.0)) continue;
         const double dEastMeters = (n.lon - _centerLon) * 111320.0 * cos(latRad);
         const double dNorthMeters = (n.lat - _centerLat) * 110540.0;
-        const int px = MAP_CX + (int)lround(dEastMeters / mpp);
+        const int px = mapCenterX() + (int)lround(dEastMeters / mpp);
         const int py = canvasCenterY() - (int)lround(dNorthMeters / mpp);
         if (px < -20 || px > 500 || py < -20 || py >= canvasHeight() + 20) continue;
 
@@ -1778,9 +1794,9 @@ void ViewMap::drawWaypoints(double latRad, double mpp) {
 
         const double dEastMeters = (wp.lon - _centerLon) * 111320.0 * cos(latRad);
         const double dNorthMeters = (wp.lat - _centerLat) * 110540.0;
-        const int px = MAP_CX + (int)lround(dEastMeters / mpp);
+        const int px = mapCenterX() + (int)lround(dEastMeters / mpp);
         const int py = canvasCenterY() - (int)lround(dNorthMeters / mpp);
-        if (px < 0 || px > 480 || py < 0 || py >= canvasHeight()) continue;
+        if (px < 0 || px > viewWidth() || py < 0 || py >= canvasHeight()) continue;
 
         _canvas.fillRect(px - 6, py - 6, 12, 12, TFT_BLACK);
         _canvas.fillRect(px - 3, py - 3, 6, 6, TFT_WHITE);
@@ -1796,6 +1812,7 @@ void ViewMap::drawWaypoints(double latRad, double mpp) {
     }
 }
 
+#endif
 void ViewMap::drawMyLocationIcon(lgfx::LGFXBase& gfx, int cx, int cy) {
     // ~25% bigger than before: the icons were hard to read on the e-paper
     gfx.drawCircle(cx, cy, 13, TFT_BLACK);
@@ -1825,6 +1842,7 @@ void ViewMap::drawMapPin(lgfx::LGFXBase& gfx, int cx, int cy, bool solid) {
 }
 
 void ViewMap::drawActionButtons(lgfx::LGFXBase& gfx) {
+#if MONOMESH_HAS_LORA
     const auto& nodes = MeshService::getInstance().getNodes();
     const uint32_t local = MeshService::getInstance().getLocalNodeNum();
     bool localPosSet = false;
@@ -1834,19 +1852,24 @@ void ViewMap::drawActionButtons(lgfx::LGFXBase& gfx) {
             break;
         }
     }
+#endif
     const int yLoc = locationButtonY();   // display coordinates
+#if MONOMESH_HAS_LORA
     const int yPin = pinButtonY();
+#endif
 
     // My location (crosshair) / set position here (pin)
-    gfx.fillRoundRect(FAB_X, yLoc, FAB_W, FAB_H, 8, TFT_WHITE);
-    gfx.drawRoundRect(FAB_X, yLoc, FAB_W, FAB_H, 8, TFT_BLACK);
-    gfx.drawRoundRect(FAB_X + 1, yLoc + 1, FAB_W - 2, FAB_H - 2, 7, TFT_BLACK);
-    drawMyLocationIcon(gfx, FAB_X + FAB_W / 2, yLoc + FAB_H / 2);
+    gfx.fillRoundRect(fabX(), yLoc, FAB_W, FAB_H, 8, TFT_WHITE);
+    gfx.drawRoundRect(fabX(), yLoc, FAB_W, FAB_H, 8, TFT_BLACK);
+    gfx.drawRoundRect(fabX() + 1, yLoc + 1, FAB_W - 2, FAB_H - 2, 7, TFT_BLACK);
+    drawMyLocationIcon(gfx, fabX() + FAB_W / 2, yLoc + FAB_H / 2);
 
-    gfx.fillRoundRect(FAB_X, yPin, FAB_W, FAB_H, 8, TFT_WHITE);
-    gfx.drawRoundRect(FAB_X, yPin, FAB_W, FAB_H, 8, TFT_BLACK);
-    gfx.drawRoundRect(FAB_X + 1, yPin + 1, FAB_W - 2, FAB_H - 2, 7, TFT_BLACK);
-    drawMapPin(gfx, FAB_X + FAB_W / 2, yPin + FAB_H / 2, localPosSet);
+#if MONOMESH_HAS_LORA
+    gfx.fillRoundRect(fabX(), yPin, FAB_W, FAB_H, 8, TFT_WHITE);
+    gfx.drawRoundRect(fabX(), yPin, FAB_W, FAB_H, 8, TFT_BLACK);
+    gfx.drawRoundRect(fabX() + 1, yPin + 1, FAB_W - 2, FAB_H - 2, 7, TFT_BLACK);
+    drawMapPin(gfx, fabX() + FAB_W / 2, yPin + FAB_H / 2, localPosSet);
+#endif
 }
 
 // Draws a string clipped to maxW px at the current text size, with "..." when it does not fit:
@@ -1868,16 +1891,19 @@ static void drawStringEllipsized(M5GFX& gfx, const char* text, int x, int y, int
 }
 
 void ViewMap::drawInfoCard(M5GFX& gfx) {
+#if MONOMESH_HAS_LORA
     const auto& nodes = MeshService::getInstance().getNodes();
     const MeshNode* sel = MeshService::getInstance().findNode(_selectedNodeNum);
     if (!sel && !nodes.empty()) sel = &nodes[0];
+#endif
 
-    gfx.drawRoundRect(10, cardY(), 460, CARD_H, 6, TFT_BLACK);
-    gfx.fillRoundRect(12, cardY() + 2, 456, CARD_H - 4, 4, TFT_WHITE);
+    gfx.drawRoundRect(10, cardY(), viewWidth() - 20, CARD_H, 6, TFT_BLACK);
+    gfx.fillRoundRect(12, cardY() + 2, viewWidth() - 24, CARD_H - 4, 4, TFT_WHITE);
     gfx.setTextColor(TFT_BLACK, TFT_WHITE);
     gfx.setTextDatum(textdatum_t::middle_left);
     gfx.setTextSize(1);
 
+#if MONOMESH_HAS_LORA
     if (!sel) {
         char packName[64];
         sanitizeDisplayText(_usePack ? _pack.name().c_str() : "No mesh node selected", packName, sizeof(packName));
@@ -1889,7 +1915,11 @@ void ViewMap::drawInfoCard(M5GFX& gfx) {
     char line1[96];
     snprintf(line1, sizeof(line1), "Node: %s (%s) | SNR: %.1f dB | RSSI: %.0f dBm",
              sel->shortName, sel->longName, sel->snr, sel->rssi);
-    drawStringEllipsized(gfx, line1, 22, cardY() + 20, 440);
+#else
+    char line1[96];
+    snprintf(line1, sizeof(line1), "Center: %.5f, %.5f", _centerLat, _centerLon);
+#endif
+    drawStringEllipsized(gfx, line1, 22, cardY() + 20, viewWidth() - 40);
 
     // Second line: map credits instead of the node coordinates (asked for explicitly). The .mmap
     // container carries its own attribution; the PNG tree is the OSM "Toner" style.
@@ -1902,6 +1932,15 @@ void ViewMap::drawInfoCard(M5GFX& gfx) {
         snprintf(line2, sizeof(line2), "Map data (c) OpenStreetMap contributors | Toner style (Stamen)");
     }
     gfx.drawString(line2, 22, cardY() + 42);
+}
+
+void ViewMap::onKey(Keyboard::Key key) {
+    if (_dragging) return;
+    auto text = key.italian();
+    if (text == "+" || text == "-") scrollPage(text == "+" ? -1 : 1);
+    else if (key.code == 79 || key.code == 80) panBy(key.code == 79 ? -64 : 64, 0);
+    else if (key.code == 81 || key.code == 82) panBy(0, key.code == 81 ? -64 : 64);
+    else ViewBase::onKey(key);
 }
 
 } // namespace MonoMesh

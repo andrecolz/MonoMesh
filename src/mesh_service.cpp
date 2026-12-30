@@ -1,6 +1,8 @@
+#include "settings_service.h"
 #include <Preferences.h>
 #include "mesh_service.h"
 #include "bsp_papermono.h"
+#include "alarm_service.h"
 #include "epd_driver.h"
 #include "storage_manager.h"
 #include "ui_engine.h"
@@ -408,7 +410,7 @@ bool MeshService::init() {
     cfg.telemetryIntervalSec = _telemetryIntervalSec;
     cfg.pkiEnabled = _pkiEnabled;
     cfg.gpsEnabled = _gpsEnabled;
-    cfg.timezoneOffset = _timezoneOffset;
+    cfg.timezoneOffset = SettingsService::getInstance().getTimezoneOffset();
 
     if (StorageManager::getInstance().loadSettings(cfg)) {
         // Never let an empty stored value wipe the identity: keep the MAC-derived default instead
@@ -430,19 +432,7 @@ bool MeshService::init() {
         _txPower = cfg.txPower;
         _modemPreset = static_cast<ModemPreset>(cfg.modemPreset);
         _hopLimit = cfg.hopLimit;
-        _frontlight = cfg.frontlight;
-        _antiGhostThreshold = cfg.antiGhostThreshold;
-        // The counter is disabled by default (0): the automatic full clear used to be dead code
-        // because the value was never applied here.
-        EPDDriver::getInstance().setAntiGhostingThreshold(_antiGhostThreshold);
-        // 0..3 = PowerOff/Standby/Clock/Standby+Clock; anything else (stale blob) falls back to Standby
-        _powerBtnAction = (cfg.powerBtnAction <= 3) ? cfg.powerBtnAction : 1;
-        _clockLandscape = cfg.clockLandscape;
-        _mapDarkTheme = cfg.mapDarkTheme;
-        _showStatusBar = cfg.showStatusBar;
-        _showNavBar = cfg.showNavBar;
-        _showDrawerHandle = cfg.showDrawerHandle;
-        _clockFlip180 = cfg.clockFlip180;
+        SettingsService::getInstance().apply(cfg);
         _nodeRole = static_cast<NodeRole>(cfg.nodeRole);
         _nodeInfoIntervalSec = cfg.nodeInfoIntervalSec > 0 ? cfg.nodeInfoIntervalSec : 10800;
         _telemetryIntervalSec = cfg.telemetryIntervalSec > 0 ? cfg.telemetryIntervalSec : 1800;
@@ -453,11 +443,7 @@ bool MeshService::init() {
                                                       : RebroadcastMode::All;
         _pkiEnabled = cfg.pkiEnabled;
         _gpsEnabled = cfg.gpsEnabled;
-        _timezoneOffset = cfg.timezoneOffset;
-        BSP::getInstance().setLedNotifications(cfg.ledNotifications);
-        BSP::getInstance().setBuzzerVolume(cfg.buzzerVolume);
-        BSP::getInstance().setBuzzerMode((cfg.buzzerMode <= 4) ? static_cast<BSP::BuzzerMode>(cfg.buzzerMode)
-                                                               : BSP::BuzzerMode::All);
+
 
         _secondaryChannels.clear();
         for (size_t i = 0; i < cfg.secondaryChannelCount && i < 7; i++) {
@@ -484,7 +470,7 @@ bool MeshService::init() {
         if (_primaryPskLen > 0) memcpy(_primaryPsk, cfg.primaryPsk, _primaryPskLen);
         _positionIntervalSec = cfg.positionIntervalSec;
         _meshTimeSync = cfg.meshTimeSync;
-        BSP::getInstance().setTimezoneOffset(_timezoneOffset);
+
 
         // Restore the channel pair learned from peers (survives reboots; TX falls back to our own
         // channel as soon as a peer confirms it again)
@@ -603,7 +589,12 @@ bool MeshService::init() {
             cm.isOutgoing = sm.isOutgoing;
             cm.isRead = true;
             cm.isAcked = sm.isAcked;
-            cm.isFailed = false;
+            // The retry queue is volatile. An interrupted send is not resumed,
+            // and legacy unacknowledged DMs carry no proof of transmission.
+            if (cm.isOutgoing && !cm.isAcked && cm.toNode != NODENUM_BROADCAST) {
+                cm.isFailed = sm.delivery == ChatDelivery::Queued || sm.delivery == ChatDelivery::Failed;
+                cm.deliveryUnknown = sm.delivery == ChatDelivery::Unknown;
+            }
             strncpy(cm.timeStr, sm.timeStr, sizeof(cm.timeStr) - 1);
             strncpy(cm.channelPreset, sm.channelPreset, sizeof(cm.channelPreset) - 1);
             // Messages saved before the channel label was stored belong to the current preset
@@ -648,6 +639,7 @@ bool MeshService::init() {
 }
 
 bool MeshService::startRadioHardware() {
+    _radioStartFailed = true;
     auto& bsp = BSP::getInstance();
     if (!bsp.setLoRaPower(true)) {
         bsp.setLoRaPower(false);
@@ -683,6 +675,7 @@ bool MeshService::startRadioHardware() {
     for (size_t len = 1; len < 256; ++len) _txAirtimeByLength[len] = _radio->getTimeOnAir(len);
     _radioConfigDirty = false;
     _radioSuspended = false;
+    _radioStartFailed = false;
     _radioReady = true;
     if (_radioTask) xTaskNotifyGive(_radioTask);
     ESP_LOGI(TAG, "SX1262 Radio initialized and listening on %.3f MHz (DIO1=%d, irq=0x%04x)",
@@ -694,11 +687,11 @@ bool MeshService::startRadioHardware() {
 bool MeshService::stopRadioHardware() {
     // Once accepted transmissions finish, park the chip and float the bus pins before cutting
     // the rail. The mutex keeps the RX worker out of the bus throughout this transition.
-    if (isRadioActive()) _radio->sleep();
+    if (_radioReady && !_radioSuspended && _radio) _radio->sleep();
     _radioReady = false;
     _radioSuspended = false;
     _radioServicedAt.store(0, std::memory_order_relaxed);
-    _radio->clearPacketReceivedAction();
+    if (_radio) _radio->clearPacketReceivedAction();
     _spiBus.end();
     for (int pin : {Pins::LORA_NSS, Pins::LORA_SCLK, Pins::LORA_MOSI, Pins::LORA_MISO,
                     Pins::LORA_BUSY, Pins::LORA_DIO1}) {
@@ -710,7 +703,45 @@ bool MeshService::stopRadioHardware() {
     return BSP::getInstance().setLoRaPower(false);
 }
 
+// ADS-B borrows the same SPI peripheral, never a second SPI driver. With the
+// mutex held, _radioReady is cleared before the worker can reach RadioLib again.
+bool MeshService::acquireAdsbRadio(SPIClass*& bus) {
+    if (_adsbRadioOwned || _outstandingTx || !lockRadio(0)) return false;
+    _adsbRadioOwned = true;
+    if (_radioReady) stopRadioHardware();
+    if (_rxQueue) xQueueReset(_rxQueue); // don't replay stale mesh receptions afterwards
+    _spiBus.begin(Pins::LORA_SCLK, Pins::LORA_MISO, Pins::LORA_MOSI, Pins::LORA_NSS);
+    pinMode(Pins::LORA_NSS, OUTPUT);
+    digitalWrite(Pins::LORA_NSS, HIGH);
+    pinMode(Pins::LORA_BUSY, INPUT);
+    bus = &_spiBus;
+    unlockRadio();
+    return true;
+}
+
+bool MeshService::releaseAdsbRadio() {
+    if (!_adsbRadioOwned) return true;
+    if (!lockRadio(0)) return false;
+    stopRadioHardware(); // cold reset: don't leave spectral-scan RAM in the chip
+    const bool restored = _radioRequested ? startRadioHardware() : true;
+    _adsbRadioOwned = false;
+    _adsbRestoreRetryAt = restored ? 0 : millis() + 1000;
+    if (restored && _radioTask) xTaskNotifyGive(_radioTask);
+    unlockRadio();
+    return restored;
+}
+
 void MeshService::updateRadioPower() {
+    if (_adsbRadioOwned) return;
+    if (_adsbRestoreRetryAt) {
+        // A missing/faulty radio must not strand the app lease or block standby.
+        // Retry cold restoration without writing the user's preferences.
+        if (!_radioRequested) { _adsbRestoreRetryAt = 0; return; }
+        if (int32_t(millis() - _adsbRestoreRetryAt) < 0 || !lockRadio(0)) return;
+        _adsbRestoreRetryAt = startRadioHardware() ? 0 : millis() + 1000;
+        unlockRadio();
+        return;
+    }
     if (_radioRequested == _radioReady || _outstandingTx || !lockRadio(0)) return;
     const bool success = _radioRequested ? startRadioHardware() : stopRadioHardware();
     if (!success && !_radioRequested) startRadioHardware();
@@ -821,12 +852,12 @@ void MeshService::processAckQueue() {
     for (size_t i = 0; i < _pendingAcks.size();) {
         auto& pending = _pendingAcks[i];
         if ((int32_t)(now - pending.expiresAt) >= 0 || pending.requirePki != _pkiEnabled) {
-            markMessageFailed(pending.packetId, "DM expired or transport changed");
+            markMessageFailed(pending.packetId, "DM expired or transport changed", pending.toNode);
             continue;
         }
         if (!pending.queued && (int32_t)(now - pending.nextAttemptAt) >= 0) {
             if (pending.attemptsLeft == 0) {
-                markMessageFailed(pending.packetId, "no ACK after TX attempts");
+                markMessageFailed(pending.packetId, "no ACK after TX attempts", pending.toNode);
                 continue;
             }
 
@@ -850,7 +881,7 @@ void MeshService::processAckQueue() {
                             false, true, pending.requirePki, pending.rawPacket, &rawLen,
                             nullptr, &usedPki, 0, pending.packetId);
                         if (!pending.queued && pending.requirePki && !usedPki) {
-                            markMessageFailed(pending.packetId, "PKI key unavailable or invalid");
+                            markMessageFailed(pending.packetId, "PKI key unavailable or invalid", pending.toNode);
                             continue;
                         }
                         if (pending.queued) {
@@ -912,7 +943,7 @@ void MeshService::radioTaskLoop() {
         if (!lockRadio(200)) continue;
         // Re-check under the lock: suspendRadio() may have parked the chip after the check above,
         // and touching the SPI bus of a sleeping SX1262 would read garbage (and re-arm it in RX).
-        if (!_radioSuspended && _radioReady) {
+        if (isRadioActive()) {
             moveRadioFramesToQueue(4);
             RadioTxFrame frame;
             if (_txQueue && _txResults && xQueueReceive(_txQueue, &frame, 0) == pdTRUE) {
@@ -934,7 +965,7 @@ void MeshService::radioTaskLoop() {
                 _radio->clearIrqFlags(RADIOLIB_SX126X_IRQ_ALL);
                 const int receiveStatus = _radio->startReceive();
                 if (receiveStatus != RADIOLIB_ERR_NONE) ESP_LOGW(TAG, "Resume RX failed (%d)", receiveStatus);
-                const RadioTxResult result = {header.id, header.from, status, frame.retry};
+                const RadioTxResult result = {header.id, header.from, header.to, status, frame.retry};
                 xQueueSend(_txResults, &result, 0);
             }
             _radioServicedAt.store(millis(), std::memory_order_relaxed);
@@ -1039,6 +1070,7 @@ bool MeshService::waitRadioIdle(uint32_t timeoutMs) {
 // begin() (which would also have to re-run the preset and DIO setup). Fails (returns false, radio
 // left in RX) only if the mutex cannot be taken, e.g. a TX is holding it.
 bool MeshService::suspendRadio() {
+    if (_adsbRadioOwned) return false;
     if (_radioSuspended) return true;
     if (!_radioReady || !_radio) return false;
     // Give a TX in flight the time to finish before parking the chip.
@@ -1065,6 +1097,7 @@ bool MeshService::suspendRadio() {
 }
 
 void MeshService::resumeRadio() {
+    if (_adsbRadioOwned) return;
     if (!_radioSuspended) return;
     if (!_radioReady || !_radio) {
         _radioSuspended = false;
@@ -1172,7 +1205,7 @@ void MeshService::update() {
 
     // Real fallback when the core-0 task could not be created (RAM): read the FIFO from the loop,
     // otherwise the node would silently never receive anything.
-    if (!_radioTask && _radioReady && !_radioSuspended && _radio) {
+    if (!_radioTask && isRadioActive() && _radio) {
         if (lockRadio(50)) {
             moveRadioFramesToQueue(4);
             unlockRadio();
@@ -1356,7 +1389,7 @@ void MeshService::processPacket(uint8_t* payload, size_t len, float snr, float r
             }
         }
         if (found) {
-            StorageManager::getInstance().updateChatMessageAck(id, UINT32_MAX);
+            StorageManager::getInstance().updateChatDelivery(id, UINT32_MAX, ChatDelivery::Acked);
             UIEngine::getInstance().requestFullRefresh();
         }
         return;
@@ -1775,7 +1808,7 @@ void MeshService::handleDecryptedData(uint32_t from, uint32_t to, uint32_t id, c
             } else {
                 ESP_LOGW(TAG, "NAK for packet 0x%08x from !%08x: %s (%u)", (unsigned)requestId, (unsigned)from,
                          routingErrorName(errCode), (unsigned)errCode);
-                markMessageFailed(requestId, routingErrorName(errCode));
+                markMessageFailed(requestId, routingErrorName(errCode), from);
             }
             uiNeedsRefresh = true;
         }
@@ -2456,7 +2489,7 @@ void MeshService::resolveMeshTime(bool accept) {
     if (!_pendingMeshTime) return;
     if (accept && _meshTimeSync) {
         const uint32_t elapsedSeconds = (millis() - _meshTimeOfferedAt) / 1000;
-        BSP::getInstance().syncRtcFromUnix(_pendingMeshTime + elapsedSeconds, _timezoneOffset);
+        BSP::getInstance().syncRtcFromUnix(_pendingMeshTime + elapsedSeconds, SettingsService::getInstance().getTimezoneOffset());
         _epochCacheMillis = 0;
     }
     _pendingMeshTime = 0;
@@ -2483,7 +2516,7 @@ void MeshService::maybeSyncRtcFromMesh(uint32_t unixUtc) {
             return;
         }
     }
-    bsp.syncRtcFromUnix(unixUtc, _timezoneOffset);
+    bsp.syncRtcFromUnix(unixUtc, SettingsService::getInstance().getTimezoneOffset());
     _epochCacheMillis = 0; // the clock just jumped, refresh the cache
 }
 
@@ -2541,22 +2574,7 @@ void MeshService::formatAgeLabel(uint32_t seconds, char* out, size_t outLen) {
     }
 }
 
-void MeshService::setTimezoneOffset(int8_t hours) {
-    if (hours < -12) hours = -12;
-    if (hours > 14) hours = 14;
-    const int8_t delta = (int8_t)(hours - _timezoneOffset);
-    _timezoneOffset = hours;
-    BSP::getInstance().setTimezoneOffset(hours);
-    // The RTC stores local wall-clock time: shift it by the offset delta so the displayed time
-    // follows the new timezone at once (fixes "clock one hour behind" with a single tap).
-    if (delta != 0 && BSP::getInstance().isRtcValid()) {
-        BSP::getInstance().addRtcSeconds((int32_t)delta * 3600);
-    }
-    _epochCacheMillis = 0;
-    ESP_LOGI(TAG, "Timezone offset set to UTC%+d", (int)hours);
-    // Persistence is left to the caller (the settings screen debounces it): saving here also rewrote
-    // the whole node CSV on every single stepper tap.
-}
+
 
 void MeshService::setMeshTimeSync(bool en) {
     if (!en) _pendingMeshTime = 0;
@@ -2784,14 +2802,21 @@ void MeshService::processTxResults() {
         }
         if (result.sender != _localNodeNum) continue;
         auto pending = std::find_if(_pendingAcks.begin(), _pendingAcks.end(),
-            [&result](const PendingAck& message) { return message.packetId == result.id && message.queued; });
+            [&result](const PendingAck& message) {
+                return message.packetId == result.id && message.toNode == result.destination && message.queued;
+            });
         if (pending != _pendingAcks.end()) {
             pending->queued = false;
             if (result.status == RADIOLIB_ERR_NONE) {
                 pending->nextAttemptAt = millis() + pending->timeoutMs;
                 pending->timeoutMs = pending->timeoutMs * 14 / 10;
+                if (!pending->transmitted) {
+                    pending->transmitted = StorageManager::getInstance().updateChatDelivery(
+                        result.id, result.destination, ChatDelivery::Sent);
+                }
                 for (auto& message : _directMessages) {
-                    if (message.id != result.id || !message.isOutgoing || !message.isSending) continue;
+                    if (message.id != result.id || message.toNode != result.destination ||
+                        !message.isOutgoing || !message.isSending) continue;
                     message.isSending = false;
                     UIEngine::getInstance().requestFullRefresh();
                     break;
@@ -2801,7 +2826,7 @@ void MeshService::processTxResults() {
                 pending->nextAttemptAt = millis() + 1500;
             }
         } else if (!result.retry && result.status != RADIOLIB_ERR_NONE) {
-            markMessageFailed(result.id, "radio TX failed");
+            markMessageFailed(result.id, "radio TX failed", result.destination);
         }
     }
 }
@@ -3086,10 +3111,12 @@ bool MeshService::sendDirectMessage(uint32_t toNode, const char* text) {
     strncpy(sm.text, dmText, sizeof(sm.text) - 1);
     sm.timestamp = msg.timestamp;
     sm.isOutgoing = true;
+    sm.delivery = ChatDelivery::Queued;
     sm.isAcked = false;
     strncpy(sm.timeStr, msg.timeStr, sizeof(sm.timeStr) - 1);
     strncpy(sm.channelPreset, msg.channelPreset, sizeof(sm.channelPreset) - 1);
-    StorageManager::getInstance().appendChatMessage(sm);
+    if (!StorageManager::getInstance().appendChatMessage(sm))
+        ESP_LOGW(TAG, "DM queued but not persisted");
 
     return true;
 }
@@ -3450,15 +3477,16 @@ void MeshService::appendLiveMessage(std::deque<ChatMessage>& history, const Chat
     }
 }
 
-void MeshService::clearChatHistory() {
+bool MeshService::clearChatHistory() {
     _broadcastMessages.clear();
     _directMessages.clear();
     _unreadCount = 0;
     _pendingAcks.clear();
     _globalMsgSeq = 0;
-    StorageManager::getInstance().clearChatHistory();
-    ESP_LOGW(TAG, "Chat history cleared (RAM + storage)");
+    const bool cleared = StorageManager::getInstance().clearChatHistory();
+    if (cleared) ESP_LOGI(TAG, "Chat history cleared from mounted storage");
     UIEngine::getInstance().requestFullRefresh();
+    return cleared;
 }
 
 void MeshService::clearDiscoveredNodes() {
@@ -4080,6 +4108,7 @@ uint32_t MeshService::getPkiKeyFingerprint() const {
 }
 
 void MeshService::regenerateIdentity(bool changeNodeNumber) {
+    if (!AlarmService::getInstance().flushPending()) return; // before changing identity and restarting
     if (sodium_init() < 0) {
         ESP_LOGE(TAG, "libsodium init failed, cannot regenerate identity");
         return;
@@ -4253,25 +4282,17 @@ bool MeshService::saveConfig(bool withNodes) {
     cfg.txPower = _txPower;
     cfg.modemPreset = static_cast<uint8_t>(_modemPreset);
     cfg.hopLimit = _hopLimit;
-    cfg.frontlight = _frontlight;
-    cfg.powerBtnAction = _powerBtnAction;
-    cfg.antiGhostThreshold = _antiGhostThreshold;
-    cfg.clockLandscape = _clockLandscape;
-    cfg.mapDarkTheme = _mapDarkTheme;
-    cfg.showStatusBar = _showStatusBar;
-    cfg.showNavBar = _showNavBar;
-    cfg.showDrawerHandle = _showDrawerHandle;
-    cfg.clockFlip180 = _clockFlip180;
+    SettingsService::getInstance().capture(cfg);
     cfg.nodeRole = static_cast<uint8_t>(_nodeRole);
     cfg.nodeInfoIntervalSec = _nodeInfoIntervalSec;
     cfg.telemetryIntervalSec = _telemetryIntervalSec;
     cfg.neighborInfoIntervalSec = _neighborInfoIntervalSec;
     cfg.dutyCyclePct = _dutyCyclePct;
     cfg.rebroadcastMode = static_cast<uint8_t>(_rebroadcastMode);
-    cfg.buzzerMode = static_cast<uint8_t>(BSP::getInstance().getBuzzerMode());
+
     cfg.pkiEnabled = _pkiEnabled;
     cfg.gpsEnabled = _gpsEnabled;
-    cfg.timezoneOffset = _timezoneOffset;
+
     cfg.nodeIdSalt = _nodeIdSalt;
     cfg.positionIntervalSec = _positionIntervalSec;
     cfg.meshTimeSync = _meshTimeSync;
@@ -4291,13 +4312,7 @@ bool MeshService::saveConfig(bool withNodes) {
     for (size_t i = 0; i < _secondaryChannels.size() && i < 7; i++) {
         cfg.secondaryChannels[i] = _secondaryChannels[i];
     }
-    cfg.ledNotifications = BSP::getInstance().getLedNotifications();
-    cfg.buzzerVolume = BSP::getInstance().getBuzzerVolume();
-    const bool saved = StorageManager::getInstance().saveSettings(cfg);
-    if (_settingsSaveFailed != !saved) {
-        _settingsSaveFailed = !saved;
-        UIEngine::getInstance().requestFullRefresh();
-    }
+    const bool saved = SettingsService::getInstance().reportSave(StorageManager::getInstance().saveSettings(cfg));
 
     // NodeDB persistence is heavy (the whole CSV is rewritten). The settings screen saves with
     // withNodes=false on every debounced change; the periodic save and the low-power/shutdown paths
@@ -4378,6 +4393,7 @@ void MeshService::markMessageAcked(uint32_t id, uint32_t fromNode) {
     for (auto& m : _directMessages) {
         if (m.id == id && m.isOutgoing && (fromNode == 0 || m.toNode == fromNode)) {
             m.isSending = false;
+            m.deliveryUnknown = false;
             m.isAcked = true;
             m.isFailed = false;
             found = true;
@@ -4392,6 +4408,7 @@ void MeshService::markMessageAcked(uint32_t id, uint32_t fromNode) {
     }
     for (auto it = _pendingAcks.begin(); it != _pendingAcks.end(); ) {
         if (it->packetId == id && (fromNode == 0 || it->toNode == fromNode)) {
+            found = true; // the bubble can age out while the DM is still pending
             it = _pendingAcks.erase(it);
         } else {
             ++it;
@@ -4401,35 +4418,37 @@ void MeshService::markMessageAcked(uint32_t id, uint32_t fromNode) {
         _pendingTracerouteId = 0;
     }
     if (found) {
-        StorageManager::getInstance().updateChatMessageAck(id, fromNode);
+        StorageManager::getInstance().updateChatDelivery(id, fromNode, ChatDelivery::Acked);
         UIEngine::getInstance().requestFullRefresh();
     }
 }
 
-void MeshService::markMessageFailed(uint32_t id, const char* reason) {
+void MeshService::markMessageFailed(uint32_t id, const char* reason, uint32_t peer) {
     bool found = false;
+    bool direct = false;
     for (auto& m : _directMessages) {
-        if (m.id == id && m.isOutgoing) {
+        if (m.id == id && m.toNode == peer && m.isOutgoing && !m.isAcked) {
             m.isSending = false;
+            m.deliveryUnknown = false;
             m.isFailed = true;
-            m.isAcked = false;
-            found = true;
+            found = direct = true;
         }
     }
     for (auto& m : _broadcastMessages) {
-        if (m.id == id && m.isOutgoing) {
+        if (m.id == id && m.isOutgoing && !m.isAcked) {
             m.isFailed = true;
-            m.isAcked = false;
             found = true;
         }
     }
     for (auto it = _pendingAcks.begin(); it != _pendingAcks.end(); ) {
-        if (it->packetId == id) {
+        if (it->packetId == id && it->toNode == peer) {
+            direct = true;
             it = _pendingAcks.erase(it);
         } else {
             ++it;
         }
     }
+    if (direct) StorageManager::getInstance().updateChatDelivery(id, peer, ChatDelivery::Failed);
     if (_pendingTracerouteId == id) {
         _pendingTracerouteId = 0;
         _lastTraceroute.pending = false;

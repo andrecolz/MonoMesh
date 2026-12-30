@@ -103,6 +103,7 @@ void AlarmService::sanitize(AlarmRecord& a) {
 
 void AlarmService::init() {
     _alarms.clear();
+    _savePending = _saveFailed = false;
     _ringing = false;
     _ringingIndex = 0;
     memset(_firedMinutes, 0, sizeof(_firedMinutes));
@@ -174,19 +175,33 @@ void AlarmService::update() {
 void AlarmService::pollLowPower() {
     tickTone();
     const uint32_t now = millis();
+    if (_savePending && (int32_t)(now - _saveAtMs) >= 0) flushPending();
     if (now - _lastPollMs >= LOW_POWER_POLL_MS) {
         _lastPollMs = now;
-        checkNow();
+        if (!_alarms.empty()) checkNow();
     }
     startNext();
 }
 
-void AlarmService::checkNow() {
-    if (_alarms.empty() || !BSP::getInstance().isRtcValid()) return;
+int AlarmService::checkBeforeClockSleep() {
+    // A redraw or a short wake can straddle the minute boundary. Never derive the
+    // next 60 s sleep from a newer RTC sample than the one the alarms saw.
+    _lastPollMs = millis();
+    const int second = checkNow();
+    startNext();
+    return second;
+}
 
+int AlarmService::checkNow() {
     int y, mo, d, hh, mm, ss;
     BSP::getInstance().getLocalDateTime(y, mo, d, hh, mm, ss);
-    queueMatches(y, mo, d, BSP::getInstance().getLocalWeekday(), hh, mm, false);
+    if (y < 2023 || mo < 1 || mo > 12 || d < 1 || d > daysInMonth(y, mo) ||
+        hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59) return -1;
+    // 1970-01-01 was a Thursday. Derive weekday from the same atomic reading,
+    // including across midnight, rather than doing another RTC read.
+    const int weekday = (toSerialDays(y, mo, d) + 4) % 7;
+    queueMatches(y, mo, d, weekday, hh, mm, false);
+    return ss;
 }
 
 bool AlarmService::queueMatches(int y, int mo, int d, int weekday, int hour, int minute, bool requirePowerWake) {
@@ -250,7 +265,8 @@ void AlarmService::startRinging(size_t index) {
     // off) and persist. A weekly alarm stays enabled for the next occurrence.
     if (a.repeat == 0) {
         _alarms[index].enabled = false;
-        save();
+        _savePending = true;
+        flushPending();
         ESP_LOGI(TAG, "One-date alarm '%s' disabled after firing", a.name);
     }
 }
@@ -353,7 +369,8 @@ int AlarmService::addAlarm(const AlarmRecord& a) {
     AlarmRecord copy = a;
     sanitize(copy);
     _alarms.push_back(copy);
-    save();
+    _savePending = true;
+    flushPending();
     ESP_LOGI(TAG, "Alarm added: '%s' %02u:%02u (%u total)", copy.name, (unsigned)copy.hour,
              (unsigned)copy.minute, (unsigned)_alarms.size());
     return (int)_alarms.size() - 1;
@@ -364,11 +381,14 @@ bool AlarmService::updateAlarm(size_t index, const AlarmRecord& a) {
     AlarmRecord copy = a;
     sanitize(copy);
     const auto& old = _alarms[index];
+    if (memcmp(&old, &copy, sizeof(copy)) == 0) return true;
     if (!copy.enabled || old.repeat != copy.repeat || old.daysMask != copy.daysMask ||
         old.year != copy.year || old.month != copy.month || old.day != copy.day ||
         old.hour != copy.hour || old.minute != copy.minute) _queuedMinutes[index] = 0;
     _alarms[index] = copy;
-    return true; // the caller persists (debounced)
+    _savePending = true;
+    _saveAtMs = millis() + 1000; // coalesce bursts independently of UI overlays
+    return true;
 }
 
 bool AlarmService::removeAlarm(size_t index) {
@@ -385,7 +405,8 @@ bool AlarmService::removeAlarm(size_t index) {
     }
     _firedMinutes[_alarms.size()] = 0;
     _queuedMinutes[_alarms.size()] = 0;
-    save();
+    _savePending = true;
+    flushPending();
     saveFiredMinutes();
     return true;
 }
@@ -395,12 +416,20 @@ bool AlarmService::setEnabled(size_t index, bool enabled) {
     if (_alarms[index].enabled == enabled) return true;
     _alarms[index].enabled = enabled;
     if (!enabled) _queuedMinutes[index] = 0;
-    save();
+    _savePending = true;
+    flushPending();
     return true;
 }
 
-void AlarmService::save() {
-    StorageManager::getInstance().saveAlarms(_alarms);
+bool AlarmService::flushPending() {
+    if (!_savePending) return true;
+    _saveFailed = !StorageManager::getInstance().saveAlarms(_alarms);
+    _savePending = _saveFailed;
+    if (_saveFailed) {
+        ESP_LOGE(TAG, "Could not save alarms; keeping edits pending");
+        _saveAtMs = millis() + 30000; // do not hammer a full or unavailable NVS
+    }
+    return !_saveFailed;
 }
 
 namespace {

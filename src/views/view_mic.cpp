@@ -1,5 +1,5 @@
 #include "view_mic.h"
-#include "settings_widgets.h"
+#include "file_row.h"
 #include "../storage_manager.h"
 #include "../ui_engine.h"
 #include <algorithm>
@@ -10,35 +10,71 @@ using namespace SWSettings;
 
 namespace {
 
-constexpr int STATUS_H = 44;
+constexpr int STATUS_H = 84;
+constexpr int TAPE_W = 128;
+constexpr int TAPE_H = 76;
+constexpr int REEL_RADIUS = 14;
+constexpr int REEL_OFFSET = 34;
+constexpr int LABEL_X = CONTENT_X + TAPE_W + 20;
+constexpr int TIMER_W = 7 * 24; // Up to four minutes digits and :ss at 4x.
+constexpr int TIMER_H = 32;
+constexpr uint32_t TICK_MS = 500;
+
+int tapeY() { return viewBodyTop() + (STATUS_H - TAPE_H) / 2; }
+int reelY() { return tapeY() + 30; }
+int timerY() { return tapeY() + 52; }
+
+void drawReels(M5GFX& gfx, unsigned phase) {
+    // Three holes per hub, advanced one clock position per frame.
+    static constexpr int8_t offsets[12][2] = {
+        {0,-10}, {5,-9}, {9,-5}, {10,0}, {9,5}, {5,9},
+        {0,10}, {-5,9}, {-9,5}, {-10,0}, {-9,-5}, {-5,-9}
+    };
+    const int cy = reelY();
+    for (int cx : {CONTENT_X + REEL_OFFSET, CONTENT_X + TAPE_W - 1 - REEL_OFFSET}) {
+        gfx.fillCircle(cx, cy, REEL_RADIUS, TFT_WHITE);
+        gfx.fillCircle(cx, cy, 4, TFT_BLACK);
+        for (unsigned i = phase; i < 12; i += 4)
+            gfx.fillCircle(cx + offsets[i][0], cy + offsets[i][1], 2, TFT_BLACK);
+    }
+}
+
+void drawCassette(M5GFX& gfx, unsigned phase) {
+    const int x = CONTENT_X, y = tapeY();
+    gfx.fillRoundRect(x, y, TAPE_W, TAPE_H, 10, TFT_BLACK);
+    gfx.fillRoundRect(x + 6, y + 6, TAPE_W - 12, 50, 6, TFT_WHITE);
+    gfx.fillRoundRect(x + 16, y + 12, TAPE_W - 32, 37, 18, TFT_BLACK);
+    gfx.fillRect(x + 56, y + 25, 16, 11, TFT_WHITE);
+    drawReels(gfx, phase);
+    for (int i = 0; i < 12; ++i)
+        gfx.drawFastHLine(x + 30 - i / 2, y + 60 + i, 68 + 2 * (i / 2), TFT_WHITE);
+    for (int dx : {40, 87}) gfx.fillCircle(x + dx, y + 66, 3, TFT_BLACK);
+    gfx.fillRect(x + 52, y + 64, 24, 4, TFT_BLACK);
+}
+
+void drawTimer(M5GFX& gfx, uint32_t seconds) {
+    char text[12];
+    snprintf(text, sizeof(text), "%02u:%02u", unsigned(seconds / 60), unsigned(seconds % 60));
+    gfx.fillRect(LABEL_X, timerY() - TIMER_H / 2, TIMER_W, TIMER_H, TFT_WHITE);
+    gfx.setTextColor(TFT_BLACK, TFT_WHITE);
+    gfx.setTextDatum(textdatum_t::middle_left);
+    gfx.setTextSize(4);
+    gfx.drawString(text, LABEL_X, timerY());
+    gfx.setTextSize(2);
+    gfx.setTextDatum(textdatum_t::middle_center);
+}
+
+int cursorX() { return M5.Display.getRotation() == 2 ? 4 : viewWidth() - 10; }
 constexpr int ROW_STEP = ROW_H + GAP;
-constexpr int PAGINATION_H = 50;
-constexpr int PAGE_BUTTON_W = 80;
-constexpr int DELETE_W = 56;
-constexpr int RIGHT = CONTENT_X + CONTENT_W;
-constexpr int DELETE_X = RIGHT - DELETE_W;
+int rightEdge() { return viewWidth() - CONTENT_X; }
 
 int listTop() { return viewBodyTop() + STATUS_H + GAP; }
-int paginationY() { return viewBottom() - PAGINATION_H; }
-size_t pageSize() { return (paginationY() - listTop()) / ROW_STEP; }
+size_t pageSize() { return (viewBottom() - listTop()) / ROW_STEP; }
 
 std::string displayName(std::string name) {
     name[2] = ':';
     if (name[5] == '-') name[5] = ':';
     return name;
-}
-
-void drawDelete(M5GFX& gfx, int cx, int cy) {
-    gfx.fillRect(cx - 10, cy - 8, 20, 3, TFT_BLACK);
-    gfx.fillRect(cx - 3, cy - 12, 6, 4, TFT_BLACK);
-    gfx.drawRect(cx - 7, cy - 5, 14, 16, TFT_BLACK);
-    gfx.fillRect(cx - 3, cy - 3, 1, 11, TFT_BLACK);
-    gfx.fillRect(cx + 2, cy - 3, 1, 11, TFT_BLACK);
-}
-
-void drawPageButton(M5GFX& gfx, int x, const char* label) {
-    gfx.drawRoundRect(x, paginationY(), PAGE_BUTTON_W, 44, CORNER, TFT_BLACK);
-    gfx.drawString(label, x + PAGE_BUTTON_W / 2, paginationY() + 22);
 }
 
 } // namespace
@@ -80,39 +116,65 @@ void ViewMic::update() {
         _deleteError = false;
         reload();
         UIEngine::getInstance().requestFullRefresh();
-    } else if (_lastState != state) {
+    } else if (_lastState != state || _talk != mic.pushToTalk()) {
         _lastState = state;
         drawStatus(M5.Display);
-        UIEngine::getInstance().requestPartialRefresh(CONTENT_X, viewBodyTop(), CONTENT_W, STATUS_H);
+        UIEngine::getInstance().requestPartialRefresh(CONTENT_X, viewBodyTop(), viewWidth() - 2 * CONTENT_X, STATUS_H);
+    } else if (state == MicRecorder::State::Recording && _mounted && !hasModal() &&
+               UIEngine::getInstance().isMicViewVisible()) {
+        // Use the same audio clock for both elements. Skip missed frames on a busy panel.
+        const uint32_t tick = mic.recordedMs() / TICK_MS;
+        if (tick == _displayedTick || M5.Display.displayBusy()) return;
+        const bool secondChanged = tick / 2 != _displayedTick / 2;
+        _displayedTick = tick;
+        drawReels(M5.Display, tick % 4);
+        if (secondChanged) drawTimer(M5.Display, tick / 2);
+
+        // One partial refresh, covering only the reels on intermediate frames.
+        constexpr int inset = REEL_OFFSET - REEL_RADIUS;
+        const int x = CONTENT_X + inset, y = reelY() - REEL_RADIUS;
+        const int w = secondChanged ? LABEL_X + TIMER_W - x : TAPE_W - 2 * inset;
+        const int h = secondChanged ? timerY() + TIMER_H / 2 - y : 2 * REEL_RADIUS + 1;
+        EPDDriver::getInstance().flushRect(x, y, w, h, false);
     }
 }
 
-void ViewMic::drawStatus(M5GFX& gfx) const {
-    const char* label = "CLICK TO RECORD / HOLD TO TALK";
-    bool active = false;
+void ViewMic::drawStatus(M5GFX& gfx) {
+    using State = MicRecorder::State;
+    _talk = MicRecorder::getInstance().pushToTalk();
+    const char* label = Keyboard::connected() ? "SPACE: REC / STOP" : "HOLD: REC   >3S: TALK";
     switch (_lastState) {
-        case MicRecorder::State::Starting: label = "STARTING..."; break;
-        case MicRecorder::State::Recording: label = "RECORDING"; active = true; break;
-        case MicRecorder::State::Saving: label = "SAVING..."; break;
-        case MicRecorder::State::MicError: label = "MICROPHONE ERROR"; break;
-        case MicRecorder::State::SdError: label = "SD WRITE ERROR"; break;
-        case MicRecorder::State::AudioDropped: label = "SAVED WITH AUDIO GAPS"; break;
-        case MicRecorder::State::NoCard:
-        case MicRecorder::State::Idle: break;
+        case State::Starting: label = "STARTING..."; break;
+        case State::Saving: label = "SAVING..."; break;
+        case State::MicError: label = "MICROPHONE ERROR"; break;
+        case State::SdError: label = "SD WRITE ERROR"; break;
+        case State::AudioDropped: label = "SAVED WITH AUDIO GAPS"; break;
+        case State::Recording:
+            if (_talk) label = "RELEASE TO SAVE";
+            else if (!Keyboard::connected()) label = "CLICK TO STOP";
+            break;
+        case State::NoCard:
+        case State::Idle: break;
     }
     if (!_mounted) label = "INSERT MICROSD";
-    else if (_deleteError && _lastState == MicRecorder::State::Idle) label = "DELETE FAILED";
-    else if (_listError && _lastState == MicRecorder::State::Idle) label = "SD READ ERROR";
+    else if (_deleteError && _lastState == State::Idle) label = "DELETE FAILED";
+    else if (_listError && _lastState == State::Idle) label = "SD READ ERROR";
 
-    const uint16_t bg = active ? TFT_BLACK : TFT_WHITE;
-    const uint16_t fg = active ? TFT_WHITE : TFT_BLACK;
-    gfx.fillRect(CONTENT_X, viewBodyTop(), CONTENT_W, STATUS_H, TFT_WHITE);
-    gfx.fillRoundRect(CONTENT_X, viewBodyTop(), CONTENT_W, STATUS_H, CORNER, bg);
-    gfx.drawRoundRect(CONTENT_X, viewBodyTop(), CONTENT_W, STATUS_H, CORNER, TFT_BLACK);
+    const bool active = _mounted && _lastState == State::Recording;
+    _displayedTick = active || _lastState == State::Saving
+        ? MicRecorder::getInstance().recordedMs() / TICK_MS : 0;
+    gfx.fillRect(CONTENT_X, viewBodyTop(), viewWidth() - 2 * CONTENT_X, STATUS_H, TFT_WHITE);
+    drawCassette(gfx, _displayedTick % 4);
     gfx.setTextSize(2);
-    gfx.setTextColor(fg, bg);
-    gfx.setTextDatum(textdatum_t::middle_center);
-    gfx.drawString(label, 240, viewBodyTop() + STATUS_H / 2);
+    gfx.setTextColor(TFT_BLACK, TFT_WHITE);
+    gfx.setTextDatum(textdatum_t::middle_left);
+    gfx.drawString(label, LABEL_X, tapeY() + 15);
+    if (active) {
+        const int x = LABEL_X + TIMER_W + 12;
+        gfx.fillCircle(x, timerY(), 6, TFT_BLACK);
+        gfx.drawString("REC", x + 14, timerY());
+    }
+    drawTimer(gfx, _displayedTick / 2);
 }
 
 void ViewMic::draw(M5GFX& gfx) {
@@ -123,34 +185,31 @@ void ViewMic::draw(M5GFX& gfx) {
     const size_t limit = pageSize();
     const size_t pages = pageCount();
     _page = std::min(_page, pages - 1);
+    drawPageNumber(gfx, _page + 1, pages);
+    gfx.setTextDatum(textdatum_t::middle_center);
     const size_t first = _page * limit;
     const size_t last = std::min(first + limit, _names.size());
     for (size_t i = first; i < last; ++i) {
         const int y = listTop() + (i - first) * ROW_STEP;
-        gfx.drawRoundRect(CONTENT_X, y, CONTENT_W, ROW_H, CORNER, TFT_BLACK);
-        gfx.drawFastVLine(DELETE_X, y + GAP, ROW_H - 2 * GAP, TFT_BLACK);
+        markRow(gfx, int(i - first), y, ROW_H, cursorX());
         gfx.setTextSize(2);
-        gfx.setTextColor(TFT_BLACK, TFT_WHITE);
-        gfx.setTextDatum(textdatum_t::middle_left);
-        gfx.drawString(displayName(_names[i]).c_str(), CONTENT_X + 12, y + ROW_H / 2);
-        drawDelete(gfx, DELETE_X + DELETE_W / 2, y + ROW_H / 2);
+        FileRow::draw(gfx, y, displayName(_names[i]), !Keyboard::connected());
     }
 
     gfx.setTextSize(2);
     gfx.setTextColor(TFT_BLACK, TFT_WHITE);
     gfx.setTextDatum(textdatum_t::middle_center);
     if (_names.empty() && _mounted && !_listError) {
-        gfx.drawString("No recordings", 240, 320);
+        gfx.drawString("No recordings", viewWidth() / 2, 320);
     }
-    if (pages > 1) {
-        char position[32];
-        snprintf(position, sizeof(position), "%u / %u", unsigned(_page + 1), unsigned(pages));
-        gfx.drawString(position, 240, paginationY() + 22);
-        if (_page > 0) drawPageButton(gfx, CONTENT_X, "<");
-        if (_page + 1 < pages) drawPageButton(gfx, RIGHT - PAGE_BUTTON_W, ">");
+    if (hasModal()) {
+        confirmModal(gfx, "DELETE RECORDING", displayName(_pendingDelete).c_str());
+        if (Keyboard::connected()) {
+            const int x = _confirmDelete ? modalOkX() : modalCancelX();
+            for (int i = 3; i <= 5; ++i)
+                gfx.drawRoundRect(x - i, modalBtnY() - i, MODAL_BTN_W + 2*i, MODAL_BTN_H + 2*i, 8, TFT_BLACK);
+        }
     }
-
-    if (hasModal()) confirmModal(gfx, "DELETE RECORDING", displayName(_pendingDelete).c_str());
 }
 
 bool ViewMic::scrollPage(int8_t direction) {
@@ -186,16 +245,50 @@ bool ViewMic::handleTouch(const TouchEvent& ev) {
     if (ev.type == TouchEventType::SwipeUp) return scrollPage(1);
     if (ev.type == TouchEventType::SwipeDown) return scrollPage(-1);
     if (ev.type != TouchEventType::Click) return false;
-    if (inRect(ev, CONTENT_X, paginationY(), PAGE_BUTTON_W, 44)) return scrollPage(-1);
-    if (inRect(ev, RIGHT - PAGE_BUTTON_W, paginationY(), PAGE_BUTTON_W, 44)) return scrollPage(1);
-    if (ev.x < DELETE_X || ev.x >= RIGHT || ev.y < listTop()) return false;
+    if (Keyboard::connected() || ev.x < FileRow::separatorX() || ev.x >= rightEdge() || ev.y < listTop()) return false;
 
     const int row = ev.y - listTop();
     const size_t index = _page * pageSize() + row / ROW_STEP;
     if (row % ROW_STEP >= ROW_H || index >= _names.size() || row / ROW_STEP >= int(pageSize())) return false;
-    _pendingDelete = _names[index];
-    ui.requestFullRefresh();
+    requestDelete(index);
     return true;
+}
+
+void ViewMic::requestDelete(size_t index) {
+    _confirmDelete = false;
+    _pendingDelete = _names[index];
+    UIEngine::getInstance().requestFullRefresh();
+}
+
+void ViewMic::onKey(Keyboard::Key key) {
+    if (hasModal()) {
+        if (key.code == 41 || key.code == 40 || key.code == 88) {
+            const int x = key.code != 41 && _confirmDelete ? modalOkX() : modalCancelX();
+            handleTouch(keyboardClick(x + 10, modalBtnY() + 10));
+        } else if (key.code == 43 || (key.code >= 79 && key.code <= 82)) {
+            const bool next = key.code == 43 ? !_confirmDelete : key.code == 79 || key.code == 81;
+            if (next != _confirmDelete) {
+                _confirmDelete = next;
+                M5.Display.setClipRect(modalCancelX() - 6, modalBtnY() - 6,
+                    modalOkX() - modalCancelX() + MODAL_BTN_W + 12, MODAL_BTN_H + 12);
+                draw(M5.Display);
+                M5.Display.clearClipRect();
+                EPDDriver::getInstance().flushRect(modalCancelX() - 6, modalBtnY() - 6,
+                    modalOkX() - modalCancelX() + MODAL_BTN_W + 12, MODAL_BTN_H + 12, false);
+            }
+        }
+        return;
+    }
+    if (key.code == 44) {
+        if (!key.repeated && !key.mods && UIEngine::getInstance().isMicViewVisible()) MicRecorder::getInstance().toggle();
+        return;
+    }
+    int n = std::min(int(pageSize()), int(_names.size()) - int(_page * pageSize()));
+    if (moveListCursor(key, n, listTop(), ROW_STEP, ROW_H, int(pageSize()),
+                       _page > 0, _page + 1 < pageCount(), cursorX())) return;
+    else if (key.code == 76 && _keyRow >= 0 && _keyRow < n)
+        requestDelete(_page * pageSize() + _keyRow);
+    else ViewBase::onKey(key);
 }
 
 } // namespace MonoMesh

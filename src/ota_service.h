@@ -8,11 +8,11 @@ namespace MonoMesh {
 
 class OtaService {
 public:
-    enum class State : uint8_t { Idle, Checking, UpToDate, Available, Installing, PreparingRestart, Restarting, Error };
+    enum class State : uint8_t { Idle, Checking, UpToDate, Available, Installing, PreparingRestart, Restarting, VerifyingBoot, Installed, Error };
 
     struct Status {
         State state = State::Idle;
-        const char* message = "Ready";
+        const char* message = "Check for updates";
         char version[18] = {};
         uint8_t progress = 0;
         uint32_t revision = 0;
@@ -56,7 +56,9 @@ private:
 
     esp_timer_handle_t _bootWatchdog = nullptr;
     bool _bootPending = false;
+#if MONOMESH_HAS_LORA
     bool _bootNeedsRadio = false;
+#endif
     bool _bootDisplayReady = false;
     uint32_t _bootChecksStartedAt = 0;
     uint32_t _bootHealthySince = 0;

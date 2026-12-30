@@ -1,3 +1,4 @@
+#include "keyboard.h"
 #include "connectivity_service.h"
 
 #include <algorithm>
@@ -46,8 +47,8 @@ static bool startBluetooth() {
         esp_bt_controller_config_t config = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
         if (esp_bt_controller_init(&config) != ESP_OK) return false;
     }
-    if (esp_bt_controller_enable(ESP_BT_MODE_BLE) == ESP_OK) return true;
-    btStop();
+    if (esp_bt_controller_enable(ESP_BT_MODE_BLE) == ESP_OK && Keyboard::start()) return true;
+    if (btStarted()) btStop();
     return false;
 }
 
@@ -118,7 +119,7 @@ bool ConnectivityService::stopWifi() {
 void ConnectivityService::suspend() {
     stopWifi();
     if (_bluetoothOn) {
-        btStop();
+        Keyboard::stop();
         _bluetoothOn = btStarted();
         ++_revision;
     }
@@ -211,8 +212,9 @@ void ConnectivityService::startWps() {
 }
 
 void ConnectivityService::update() {
+    if (_bluetoothOn && Keyboard::update()) ++_revision;
     if (_bluetoothRequested != _bluetoothOn && !_bluetoothFailed) {
-        _bluetoothFailed = _bluetoothRequested ? !startBluetooth() : !btStop();
+        _bluetoothFailed = _bluetoothRequested ? !startBluetooth() : !Keyboard::stop();
         _bluetoothOn = btStarted();
         if (_bluetoothFailed) {
             _bluetoothRequested = _bluetoothOn;

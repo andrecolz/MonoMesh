@@ -119,6 +119,7 @@ struct ChatMessage {
     bool isAcked = false;
     bool isFailed = false;
     bool isSending = false;
+    bool deliveryUnknown = false; // legacy unacknowledged DM; no evidence of a TX
     char timeStr[8] = "";
     char channelPreset[16] = "";
     uint32_t seq = 0;
@@ -130,6 +131,7 @@ struct PendingAck {
     char text[224] = "";
     uint8_t attemptsLeft = 4;
     bool queued = false;
+    bool transmitted = false; // journal the first successful TX only
     bool requirePki = false;
     uint32_t timeoutMs = 8000;
     uint32_t nextAttemptAt = 0;
@@ -172,7 +174,7 @@ public:
 
     void sendAck(uint32_t toNode, uint32_t originalPacketId);
     void markMessageAcked(uint32_t id, uint32_t fromNode = 0);
-    void markMessageFailed(uint32_t id, const char* reason);
+    void markMessageFailed(uint32_t id, const char* reason, uint32_t peer);
 
     // Node Information
     uint32_t getLocalNodeNum() const { return _localNodeNum; }
@@ -210,7 +212,7 @@ public:
     void markDirectMessagesRead(uint32_t nodeNum);
 
     // Reset in-RAM history / node DB (the settings screen clears both RAM and storage)
-    void clearChatHistory();
+    bool clearChatHistory();
     void clearDiscoveredNodes();
 
     // Waypoints received over the air
@@ -222,8 +224,7 @@ public:
     static void formatAgeLabel(uint32_t seconds, char* out, size_t outLen);
 
     // Clock
-    int8_t getTimezoneOffset() const { return _timezoneOffset; }
-    void setTimezoneOffset(int8_t hours);
+    void invalidateEpochCache() { _epochCacheMillis = 0; }
     bool getMeshTimeSync() const { return _meshTimeSync; }
     void setMeshTimeSync(bool en);
 
@@ -238,11 +239,15 @@ public:
     // CLOCK power mode: park the SX1262 in sleep so the radio stops drawing RX current, keeping the
     // rail on (the chip keeps its configuration, so resuming does not need a full begin()). While
     // suspended the core-0 task and every radio query must not touch the SPI bus.
+    bool acquireAdsbRadio(SPIClass*& bus); // main loop only, retry while TX completes
+    bool releaseAdsbRadio();
+    bool isAdsbRadioOwned() const { return _adsbRadioOwned; }
     bool suspendRadio();
     void resumeRadio();
     bool isRadioSuspended() const { return _radioSuspended; }
     bool isRadioEnabled() const { return _radioReady; }
-    bool isRadioActive() const { return _radioReady && !_radioSuspended; }
+    bool isRadioActive() const { return _radioReady && !_radioSuspended && !_adsbRadioOwned; }
+    bool radioStartFailed() const { return _radioStartFailed; }
     bool radioRequested() const { return _radioRequested; }
     bool radioOperational();
     void requestRadioEnabled(bool enabled) { _radioRequested = enabled; }
@@ -329,25 +334,7 @@ public:
     void setFrequencySlot(uint16_t slot);
     uint8_t getHopLimit() const { return _hopLimit; }
     void setHopLimit(uint8_t hops);
-    uint8_t getFrontlight() const { return _frontlight; }
-    void setFrontlight(uint8_t fl) { _frontlight = (fl > 100) ? 100 : fl; }
-    uint16_t getAntiGhostThreshold() const { return _antiGhostThreshold; }
-    uint8_t getPowerBtnAction() const { return _powerBtnAction; }
-    void setPowerBtnAction(uint8_t act) { _powerBtnAction = (act <= 3) ? act : 1; }
-    bool getClockLandscape() const { return _clockLandscape; }
-    void setClockLandscape(bool en) { _clockLandscape = en; }
-    // Map view theme. Containers are always stored in the light style: the dark
-    // palette is applied by the renderer at runtime (FLAG_DARK is ignored).
-    bool getMapDarkTheme() const { return _mapDarkTheme; }
-    void setMapDarkTheme(bool en) { _mapDarkTheme = en; }
-    bool showStatusBar() const { return _showStatusBar; }
-    void setShowStatusBar(bool visible) { _showStatusBar = visible; }
-    bool showNavBar() const { return _showNavBar; }
-    void setShowNavBar(bool visible) { _showNavBar = visible; }
-    bool showDrawerHandle() const { return _showDrawerHandle; }
-    void setShowDrawerHandle(bool visible) { _showDrawerHandle = visible; }
-    bool getClockFlip180() const { return _clockFlip180; }
-    void setClockFlip180(bool en) { _clockFlip180 = en; }
+
     // Broadcast intervals (seconds). 0 = disabled for position/NeighborInfo; NodeInfo and telemetry
     // coerce 0 to their default interval (10800/1800) in the setters.
     uint32_t getNodeInfoIntervalSec() const { return _nodeInfoIntervalSec; }
@@ -377,7 +364,7 @@ public:
     void setRebroadcastMode(RebroadcastMode mode) { _rebroadcastMode = mode; }
 
     bool saveConfig(bool withNodes = true);
-    bool settingsSaveFailed() const { return _settingsSaveFailed; }
+
     // Force the next periodic NodeDB save to run soon (used after the SD card is remounted: node
     // updates collected while the card was unmounted only live in the NVS mirror otherwise).
     void requestNodePersist();
@@ -418,27 +405,20 @@ private:
     char _localLongName[32] = "MonoMesh-Node";
     char _localShortName[8] = "MM";
     int8_t _txPower = 22; // dBm
-    bool _settingsSaveFailed = false;
+
     float _frequency = 869.525f; // EU868 Meshtastic default
     RadioRegion _radioRegion = RadioRegion::Eu868;
     uint16_t _frequencySlot = 0;
     ModemPreset _modemPreset = ModemPreset::MediumFast;
     uint8_t _hopLimit = 3;
-    uint8_t _frontlight = 30;
-    uint16_t _antiGhostThreshold = 0; // 0 = disabled (partial updates only), see EPDDriver
-    uint8_t _powerBtnAction = 1; // 0=PowerOff, 1=Standby, 2=Clock, 3=Standby+Clock (default Standby)
-    bool _clockLandscape = true; // clock face orientation (default landscape)
-    bool _clockFlip180 = false;  // clock face upside down (180°, for an inverted wall mount)
-    bool _mapDarkTheme = false;  // map view: inverted palette (device setting)
-    bool _showStatusBar = true;
-    bool _showNavBar = true;
-    bool _showDrawerHandle = false;
+
     uint8_t _dutyCyclePct = 0;   // 0 = region default, 100 = override (no limit)
     RebroadcastMode _rebroadcastMode = RebroadcastMode::All;
     // True while the SX1262 is parked in sleep by the CLOCK power mode: no radio register may be
     // touched until resumeRadio() (the chip answers 0x00/garbage with its rail still on).
     std::atomic<bool> _radioSuspended{false};
     bool _radioRequested = true;
+    bool _radioStartFailed = false; // transient, never infer a board model from a failed start
     // Set when a radio reconfiguration could not take _radioMutex (a TX holds it for the whole
     // airtime): update() retries, so the chip cannot stay on a different config than _frequency/etc.
     bool _radioConfigDirty = false;
@@ -463,7 +443,7 @@ private:
     char _primaryChannelName[16] = "";
     uint8_t _primaryPsk[32] = {0};
     uint8_t _primaryPskLen = 16;
-    int8_t _timezoneOffset = 1;
+
     bool _pkiEnabled = true;
     bool _gpsEnabled = true;
     uint8_t _localPublicKey[32] = {0};
@@ -520,6 +500,7 @@ private:
     struct RadioTxResult {
         uint32_t id;
         uint32_t sender;
+        uint32_t destination;
         int16_t status;
         bool retry;
     };
@@ -670,6 +651,8 @@ private:
     Module* _radioModule = nullptr;
     SX1262* _radio = nullptr;
     std::atomic<bool> _radioReady{false};
+    std::atomic<bool> _adsbRadioOwned{false};
+    uint32_t _adsbRestoreRetryAt = 0;
 
     void processPacket(uint8_t* payload, size_t len, float snr, float rssi);
     void handleDecryptedData(uint32_t from, uint32_t to, uint32_t id, const uint8_t* data, size_t len,

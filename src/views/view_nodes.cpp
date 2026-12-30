@@ -120,19 +120,20 @@ void ViewNodes::drawPadlock(M5GFX& gfx, int x, int y, bool locked) {
 }
 
 void ViewNodes::drawTraceroutePanel(M5GFX& gfx) {
+    const int dx = (viewWidth() - 480) / 2, dy = landscape() ? -110 : 0;
     const auto& tr = MeshService::getInstance().getLastTraceroute();
 
-    gfx.fillRoundRect(20, 130, 440, 440, 8, TFT_WHITE);
-    gfx.drawRoundRect(20, 130, 440, 440, 8, TFT_BLACK);
-    gfx.drawRoundRect(21, 131, 438, 438, 7, TFT_BLACK);
-    gfx.fillRect(22, 132, 436, 40, TFT_LIGHTGRAY);
+    gfx.fillRoundRect(dx + 20, dy + 130, 440, 440, 8, TFT_WHITE);
+    gfx.drawRoundRect(dx + 20, dy + 130, 440, 440, 8, TFT_BLACK);
+    gfx.drawRoundRect(dx + 21, dy + 131, 438, 438, 7, TFT_BLACK);
+    gfx.fillRect(dx + 22, dy + 132, 436, 40, TFT_LIGHTGRAY);
 
     gfx.setTextColor(TFT_BLACK, TFT_LIGHTGRAY);
     gfx.setTextDatum(textdatum_t::middle_center);
     gfx.setTextSize(2);
     char title[48];
     snprintf(title, sizeof(title), "TRACEROUTE !%08x", (unsigned)tr.target);
-    gfx.drawString(title, 240, 152);
+    gfx.drawString(title, dx + 240, dy + 152);
 
     gfx.setTextDatum(textdatum_t::top_left);
     gfx.setTextColor(TFT_BLACK, TFT_WHITE);
@@ -159,7 +160,7 @@ void ViewNodes::drawTraceroutePanel(M5GFX& gfx) {
         size_t copyLen = take < sizeof(out) - 1 ? take : sizeof(out) - 1;
         memcpy(out, p, copyLen);
         out[copyLen] = '\0';
-        gfx.drawString(out, 36, lineY + line * 28);
+        gfx.drawString(out, dx + 36, dy + lineY + line * 28);
         p += take;
         while (*p == ' ') p++;
         line++;
@@ -170,7 +171,7 @@ void ViewNodes::drawTraceroutePanel(M5GFX& gfx) {
         snprintf(info, sizeof(info), "Forward: %u hop | Return: %u hop",
                  (unsigned)tr.forward.size(), (unsigned)tr.back.size());
         gfx.setTextSize(1);
-        gfx.drawString(info, 36, 450);
+        gfx.drawString(info, dx + 36, dy + 450);
     }
 
     // Extra node details (MAC / environment metrics / peer status string)
@@ -187,7 +188,7 @@ void ViewNodes::drawTraceroutePanel(M5GFX& gfx) {
         } else {
             snprintf(l1, sizeof(l1), "MAC: -- | Bat %u%% %.2fV", (unsigned)infoNode->battery, infoNode->voltage);
         }
-        drawStringEllipsized(gfx, l1, 36, 416, 400);
+        drawStringEllipsized(gfx, l1, dx + 36, dy + 416, 400);
 
         char l2[80];
         if (infoNode->hasEnvMetrics) {
@@ -201,33 +202,32 @@ void ViewNodes::drawTraceroutePanel(M5GFX& gfx) {
         } else {
             snprintf(l2, sizeof(l2), "Environment: no telemetry data");
         }
-        drawStringEllipsized(gfx, l2, 36, 432, 400);
+        drawStringEllipsized(gfx, l2, dx + 36, dy + 432, 400);
 
         if (infoNode->statusText[0] != '\0') {
             char l3[64];
             snprintf(l3, sizeof(l3), "Status: %.44s", infoNode->statusText);
-            drawStringEllipsized(gfx, l3, 36, 466, 400);
+            drawStringEllipsized(gfx, l3, dx + 36, dy + 466, 400);
         }
     }
 
     // Re-run button: same CANCEL/CONFIRM convention as the settings modals (CONFIRM = primary)
-    gfx.drawRoundRect(40, 490, 180, 54, 6, TFT_BLACK);
-    gfx.fillRoundRect(42, 492, 176, 50, 5, TFT_BLACK);
+    gfx.drawRoundRect(dx + 40, dy + 490, 180, 54, 6, TFT_BLACK);
+    gfx.fillRoundRect(dx + 42, dy + 492, 176, 50, 5, TFT_BLACK);
     gfx.setTextSize(2);
     gfx.setTextDatum(textdatum_t::middle_center);
     gfx.setTextColor(TFT_WHITE, TFT_BLACK);
-    gfx.drawString("CONFIRM", 130, 517);
+    gfx.drawString("CONFIRM", dx + 130, dy + 517);
 
     // Close button
-    gfx.drawRoundRect(260, 490, 180, 54, 6, TFT_BLACK);
-    gfx.fillRoundRect(262, 492, 176, 50, 5, TFT_LIGHTGRAY);
+    gfx.drawRoundRect(dx + 260, dy + 490, 180, 54, 6, TFT_BLACK);
+    gfx.fillRoundRect(dx + 262, dy + 492, 176, 50, 5, TFT_LIGHTGRAY);
     gfx.setTextColor(TFT_BLACK, TFT_LIGHTGRAY);
-    gfx.drawString("CANCEL", 350, 517);
+    gfx.drawString("CANCEL", dx + 350, dy + 517);
 }
-
 void ViewNodes::draw(M5GFX& gfx) {
     const int top = viewTop();
-    gfx.fillRect(0, top, 480, viewHeight(), TFT_WHITE);
+    gfx.fillRect(0, top, viewWidth(), viewHeight(), TFT_WHITE);
 
     const auto& nodes = MeshService::getInstance().getNodes();
     const size_t pageSize = nodePageSize();
@@ -245,17 +245,14 @@ void ViewNodes::draw(M5GFX& gfx) {
     gfx.drawString(headerText, 18, top + VIEW_HEADER_HEIGHT / 2);
 
     // Page indicator [P/N] on the top right
-    char pageText[16];
-    snprintf(pageText, sizeof(pageText), "[%d/%d]", _currentPage, totalPages);
-    gfx.setTextDatum(textdatum_t::middle_right);
-    gfx.drawString(pageText, 466, top + VIEW_HEADER_HEIGHT / 2);
+    drawPageNumber(gfx, _currentPage, totalPages);
 
     // List of Nodes
     if (nodes.empty()) {
         gfx.setTextColor(TFT_BLACK, TFT_WHITE);
         gfx.setTextDatum(textdatum_t::middle_center);
         gfx.setTextSize(2);
-        gfx.drawString("No active nodes", 240, 320);
+        gfx.drawString("No active nodes", viewWidth() / 2, 320);
     } else {
         size_t startIdx = (size_t)(_currentPage - 1) * pageSize;
         size_t endIdx = std::min(startIdx + pageSize, nodes.size());
@@ -266,8 +263,9 @@ void ViewNodes::draw(M5GFX& gfx) {
             int cardIndexOnPage = (int)(i - startIdx);
             int cardY = startY + cardIndexOnPage * nodeCardStep();
 
-        gfx.drawRoundRect(14, cardY, 452, NODE_CARD_H, 6, TFT_BLACK);
-        gfx.fillRoundRect(16, cardY + 2, 448, NODE_CARD_H - 4, 4, TFT_WHITE);
+        markRow(gfx, cardIndexOnPage, cardY, NODE_CARD_H);
+        gfx.drawRoundRect(14, cardY, viewWidth() - 28, NODE_CARD_H, 6, TFT_BLACK);
+        gfx.fillRoundRect(16, cardY + 2, viewWidth() - 32, NODE_CARD_H - 4, 4, TFT_WHITE);
 
         // Short Name badge (pure black on white with bold border for maximum contrast). The name
         // comes from the peer: sanitize it and clip it to the badge, or a longer-than-4 name would
@@ -287,7 +285,7 @@ void ViewNodes::draw(M5GFX& gfx) {
         gfx.setTextColor(TFT_BLACK, TFT_WHITE);
         gfx.setTextDatum(textdatum_t::top_left);
         gfx.setTextSize(2);
-        drawStringEllipsized(gfx, node.longName, 100, cardY + 12, 314);
+        drawStringEllipsized(gfx, node.longName, 100, cardY + 12, viewWidth() - 166);
 
         // Details line: ID, SNR, hop distance, battery (+ coordinates when known)
         gfx.setTextSize(1);
@@ -305,17 +303,17 @@ void ViewNodes::draw(M5GFX& gfx) {
             snprintf(details, sizeof(details), "ID: %s | %.1fdB | %uhop | Bat %s", node.idStr, node.snr,
                      (unsigned)node.hopsAway, batTxt);
         }
-        drawStringEllipsized(gfx, details, 100, cardY + 42, 314);
+        drawStringEllipsized(gfx, details, 100, cardY + 42, viewWidth() - 166);
 
         // Role + Last Heard
         char ageTxt[20];
         MeshService::formatAgeLabel(MeshService::getInstance().getNodeAgeSeconds(node), ageTxt, sizeof(ageTxt));
         char status[48];
         snprintf(status, sizeof(status), "%s | %s", roleTxt, ageTxt);
-        drawStringEllipsized(gfx, status, 100, cardY + 58, 314);
+        drawStringEllipsized(gfx, status, 100, cardY + 58, viewWidth() - 166);
 
         // PKI padlock: closed when we hold a verified/known public key for this node
-        drawPadlock(gfx, 426, cardY + 44, node.hasPublicKey);
+        drawPadlock(gfx, viewWidth() - 54, cardY + 44, node.hasPublicKey);
         }
     }
 
@@ -326,15 +324,16 @@ void ViewNodes::draw(M5GFX& gfx) {
 
     // Modal Context Menu (if open)
     if (_modalOpen) {
+        const int dx = (viewWidth() - 480) / 2, dy = landscape() ? -120 : 0;
         const MeshNode* sel = MeshService::getInstance().findNode(_selectedNodeNum);
         if (sel) {
             // Darkened backdrop box
-            gfx.fillRoundRect(30, 180, 420, 360, 8, TFT_WHITE);
-            gfx.drawRoundRect(30, 180, 420, 360, 8, TFT_BLACK);
-            gfx.drawRoundRect(31, 181, 418, 358, 7, TFT_BLACK);
+            gfx.fillRoundRect(dx + 30, dy + 180, 420, 360, 8, TFT_WHITE);
+            gfx.drawRoundRect(dx + 30, dy + 180, 420, 360, 8, TFT_BLACK);
+            gfx.drawRoundRect(dx + 31, dy + 181, 418, 358, 7, TFT_BLACK);
 
             // Modal Header
-            gfx.fillRect(32, 182, 416, 40, TFT_LIGHTGRAY);
+            gfx.fillRect(dx + 32, dy + 182, 416, 40, TFT_LIGHTGRAY);
             gfx.setTextColor(TFT_BLACK, TFT_LIGHTGRAY);
             gfx.setTextDatum(textdatum_t::middle_center);
             gfx.setTextSize(2);
@@ -342,39 +341,40 @@ void ViewNodes::draw(M5GFX& gfx) {
             char shortClean[12];
             sanitizeDisplayText(sel->shortName, shortClean, sizeof(shortClean));
             snprintf(modalTitle, sizeof(modalTitle), "Node: %s (%s)", shortClean[0] ? shortClean : "?", sel->idStr);
-            gfx.drawString(modalTitle, 240, 202);
+            gfx.drawString(modalTitle, dx + 240, dy + 202);
 
             // Button 1: Send DM (Y: 240..290)
-            gfx.drawRoundRect(50, 240, 380, 50, 6, TFT_BLACK);
-            gfx.fillRoundRect(52, 242, 376, 46, 4, TFT_WHITE);
+            gfx.drawRoundRect(dx + 50, dy + 240, 380, 50, 6, TFT_BLACK);
+            gfx.fillRoundRect(dx + 52, dy + 242, 376, 46, 4, TFT_WHITE);
             gfx.setTextColor(TFT_BLACK, TFT_WHITE);
-            gfx.drawString("Send direct message (DM)", 240, 265);
+            gfx.drawString("Send direct message (DM)", dx + 240, dy + 265);
 
             // Button 2: View on map (Y: 310..360). Greyed out with an X when the node has no position.
             const bool canShowOnMap = sel->hasPosition && (sel->lat != 0.0 || sel->lon != 0.0);
-            gfx.drawRoundRect(50, 310, 380, 50, 6, TFT_BLACK);
-            gfx.fillRoundRect(52, 312, 376, 46, 4, canShowOnMap ? TFT_WHITE : TFT_LIGHTGRAY);
+            gfx.drawRoundRect(dx + 50, dy + 310, 380, 50, 6, TFT_BLACK);
+            gfx.fillRoundRect(dx + 52, dy + 312, 376, 46, 4, canShowOnMap ? TFT_WHITE : TFT_LIGHTGRAY);
             gfx.setTextColor(TFT_BLACK, canShowOnMap ? TFT_WHITE : TFT_LIGHTGRAY);
-            gfx.drawString("VIEW ON MAP", 240, 335);
+            gfx.drawString("VIEW ON MAP", dx + 240, dy + 335);
             if (!canShowOnMap) {
                 // Not clickable: cross the whole button out
-                gfx.drawLine(52, 312, 428, 358, TFT_BLACK);
-                gfx.drawLine(52, 313, 427, 358, TFT_BLACK);
-                gfx.drawLine(428, 312, 52, 358, TFT_BLACK);
-                gfx.drawLine(428, 313, 53, 358, TFT_BLACK);
+                gfx.drawLine(dx + 52, dy + 312, dx + 428, dy + 358, TFT_BLACK);
+                gfx.drawLine(dx + 52, dy + 313, dx + 427, dy + 358, TFT_BLACK);
+                gfx.drawLine(dx + 428, dy + 312, dx + 52, dy + 358, TFT_BLACK);
+                gfx.drawLine(dx + 428, dy + 313, dx + 53, dy + 358, TFT_BLACK);
             }
             gfx.setTextColor(TFT_BLACK, TFT_WHITE);
 
             // Button 3: Traceroute / Details (Y: 380..430)
-            gfx.drawRoundRect(50, 380, 380, 50, 6, TFT_BLACK);
-            gfx.fillRoundRect(52, 382, 376, 46, 4, TFT_WHITE);
-            gfx.drawString("Node details / Traceroute", 240, 405);
+            gfx.drawRoundRect(dx + 50, dy + 380, 380, 50, 6, TFT_BLACK);
+            gfx.fillRoundRect(dx + 52, dy + 382, 376, 46, 4, TFT_WHITE);
+            gfx.drawString("Node details / Traceroute", dx + 240, dy + 405);
 
             // Button 4: CANCEL (Y: 460..510)
-            gfx.drawRoundRect(50, 460, 380, 50, 6, TFT_BLACK);
-            gfx.fillRoundRect(52, 462, 376, 46, 4, TFT_LIGHTGRAY);
+            gfx.drawRoundRect(dx + 50, dy + 460, 380, 50, 6, TFT_BLACK);
+            gfx.fillRoundRect(dx + 52, dy + 462, 376, 46, 4, TFT_LIGHTGRAY);
             gfx.setTextColor(TFT_BLACK, TFT_LIGHTGRAY);
-            gfx.drawString("CANCEL", 240, 485);
+            gfx.drawString("CANCEL", dx + 240, dy + 485);
+            if (Keyboard::connected()) gfx.fillRect(dx + 38, dy + (_action == 3 ? 460 : 240 + 70 * _action), 6, 50, TFT_BLACK);
         }
     }
 }
@@ -394,8 +394,12 @@ static void sendNodeDm(uint32_t nodeNum, const std::string& text) {
     ViewChat::openDM(nodeNum);
     UIEngine::getInstance().setView(0); // Jump to CHAT view
 }
-
-bool ViewNodes::handleTouch(const TouchEvent& ev) {
+bool ViewNodes::handleTouch(const TouchEvent& input) {
+    auto ev = input;
+    if (hasModal() && landscape()) {
+        ev.x -= (viewWidth() - 480) / 2;
+        ev.y += _tracerouteOpen ? 110 : 120;
+    }
     if (_tracerouteOpen) {
         if (ev.type != TouchEventType::Click && ev.type != TouchEventType::Up) return true;
         // "CONFIRM": re-run the traceroute
@@ -501,6 +505,7 @@ bool ViewNodes::handleTouch(const TouchEvent& ev) {
         int cardY = startY + cardIndexOnPage * nodeCardStep();
         if (ev.y >= cardY && ev.y < cardY + NODE_CARD_H) {
             _selectedNodeNum = nodes[i].nodeNum;
+            _action = 0;
             _modalOpen = true;
             UIEngine::getInstance().requestFullRefresh();
             return true;
@@ -508,6 +513,32 @@ bool ViewNodes::handleTouch(const TouchEvent& ev) {
     }
 
     return false;
+}
+
+void ViewNodes::onKey(Keyboard::Key key) {
+    auto& ui = UIEngine::getInstance();
+    bool enter = key.code == 40 || key.code == 88;
+    if (key.code == 41 && hasModal()) {
+        _tracerouteOpen = _modalOpen = false;
+        ui.requestFullRefresh();
+    } else if (_tracerouteOpen) {
+        if (enter) handleTouch(keyboardClick(viewWidth() / 2 + 105, landscape() ? 405 : 515));
+    } else if (_modalOpen) {
+        if (enter) handleTouch(keyboardClick(viewWidth() / 2, (_action == 3 ? 485 : 265 + 70 * _action) - (landscape() ? 120 : 0)));
+        else if (key.code == 81 || key.code == 82 || key.code == 43) {
+            _action = (_action + (key.code == 82 ? 3 : 1)) % 4;
+            ui.requestFullRefresh();
+        }
+    } else {
+        const int rows = int(nodePageSize());
+        const int n = std::min(rows, int(MeshService::getInstance().getNodes().size()) - (_currentPage - 1) * rows);
+        if (moveListCursor(key, n, viewBodyTop(), nodeCardStep(), NODE_CARD_H, rows,
+                           _currentPage > 1, _currentPage * rows < int(MeshService::getInstance().getNodes().size()))) return;
+        if (enter && n > 0) {
+            _keyRow = std::min(n - 1, std::max(0, _keyRow));
+            handleTouch(keyboardClick(120, viewBodyTop() + _keyRow * nodeCardStep() + 10));
+        } else ViewBase::onKey(key);
+    }
 }
 
 } // namespace MonoMesh

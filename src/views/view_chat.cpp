@@ -1,3 +1,4 @@
+#include "../chat_text.h"
 #include "view_chat.h"
 #include "../mesh_service.h"
 #include "../bsp_papermono.h"
@@ -48,6 +49,7 @@ bool ViewChat::resetToRoot() {
 }
 
 void ViewChat::onEnter() {
+    s_currentPage = 0;
     if (s_mode == ChatMode::ChannelChat) {
         MeshService::getInstance().markChannelMessagesRead(s_activeChannelPreset.c_str());
         s_lastMessageCount = MeshService::getInstance().getBroadcastMessageCountForPreset(s_activeChannelPreset.c_str());
@@ -118,7 +120,7 @@ static void drawErrorIcon(M5GFX& gfx, int x, int y, uint16_t color) {
 
 // Chat bubbles and the compose box align with the conversation list cards.
 static constexpr int CHAT_SIDE_MARGIN = 14;
-static constexpr int COMPOSE_BOX_W = 480 - 2 * CHAT_SIDE_MARGIN;
+static int composeWidth() { return viewWidth() - 2 * CHAT_SIDE_MARGIN; }
 static int composeTop() { return viewBottom() - 66; }
 
 // ---------------------------------------------------------------- chat bubble geometry
@@ -146,115 +148,15 @@ static std::vector<std::string> wrapText(const char* text, size_t maxCharsPerLin
     // BUBBLE_MAX_LINES, with "..." on the last line.
     char clean[256];
     sanitizeDisplayText(text, clean, sizeof(clean));
-    if (clean[0] == '\0') {
-        lines.push_back("");
-        return lines;
-    }
-
-    std::string currentLine;
-    const char* p = clean;
-
-    while (*p) {
-        while (*p == ' ') {
-            if (!currentLine.empty()) {
-                if (currentLine.length() + 1 <= maxCharsPerLine) {
-                    currentLine += ' ';
-                } else {
-                    lines.push_back(currentLine);
-                    currentLine.clear();
-                }
-            }
-            p++;
-        }
-        if (*p == '\0') break;
-
-        const char* wordStart = p;
-        while (*p && *p != ' ' && *p != '\n') p++;
-        size_t wordLen = p - wordStart;
-        std::string wrd(wordStart, wordLen);
-
-        if (currentLine.empty()) {
-            if (wrd.length() <= maxCharsPerLine) {
-                currentLine = wrd;
-            } else {
-                size_t offset = 0;
-                while (offset < wrd.length()) {
-                    size_t chunk = std::min(maxCharsPerLine, wrd.length() - offset);
-                    lines.push_back(wrd.substr(offset, chunk));
-                    offset += chunk;
-                }
-            }
-        } else {
-            if (currentLine.length() + wrd.length() <= maxCharsPerLine) {
-                currentLine += wrd;
-            } else {
-                lines.push_back(currentLine);
-                if (wrd.length() <= maxCharsPerLine) {
-                    currentLine = wrd;
-                } else {
-                    size_t offset = 0;
-                    while (offset < wrd.length()) {
-                        size_t chunk = std::min(maxCharsPerLine, wrd.length() - offset);
-                        if (offset + chunk == wrd.length()) {
-                            currentLine = wrd.substr(offset, chunk);
-                        } else {
-                            lines.push_back(wrd.substr(offset, chunk));
-                        }
-                        offset += chunk;
-                    }
-                }
-            }
-        }
-
-        if (*p == '\n') {
-            if (!currentLine.empty()) {
-                lines.push_back(currentLine);
-                currentLine.clear();
-            }
-            p++;
-        }
-    }
-
-    if (!currentLine.empty()) {
-        lines.push_back(currentLine);
-    }
-
-    if (lines.empty()) lines.push_back("");
-    if (lines.size() > BUBBLE_MAX_LINES) {
-        lines.resize(BUBBLE_MAX_LINES);
-        std::string& last = lines.back();
-        if (maxCharsPerLine > 3 && last.size() > maxCharsPerLine - 3) {
-            last.resize(maxCharsPerLine - 3);
-            // resize() cuts on a byte boundary: do not leave a dangling UTF-8 lead byte, or the
-            // following "..." is decoded as a continuation and renders as a garbage glyph.
-            while (!last.empty() && ((unsigned char)last.back() & 0xC0) == 0x80) last.pop_back();
-            if (!last.empty() && (unsigned char)last.back() >= 0xC0) last.pop_back();
-        }
-        last += "...";
-    }
-    return lines;
+    return ChatText::wrap(clean, maxCharsPerLine, BUBBLE_MAX_LINES);
 }
 
-// Pack as many bubbles as fit between the view header and compose bar. Each bubble has a 32 px
-// header and reserves 20 px per wrapped text line.
-static std::vector<size_t> computeChatPageStarts(const std::vector<ChatMessage>& msgs) {
-    const int top = viewBodyTop();
-    const int bottom = composeTop() - 12;
+static int chatBottom() { return composeTop() - 12; }
 
-    std::vector<size_t> starts;
-    size_t i = 0;
-    while (i < msgs.size()) {
-        starts.push_back(i);
-        int y = top;
-        while (i < msgs.size()) {
-            int boxH = 32 + (int)wrapText(msgs[i].text, BUBBLE_LINE_CHARS).size() * BUBBLE_LINE_H;
-            if (y + boxH > bottom && y > top) break; // always show at least one bubble
-            y += boxH + BUBBLE_GAP;
-            ++i;
-        }
-    }
-    if (starts.empty()) starts.push_back(0);
-    return starts;
+static std::vector<ChatText::Page> computeChatPages(const std::vector<ChatMessage>& msgs) {
+    return ChatText::paginate(msgs.size(), chatBottom() - viewBodyTop(), BUBBLE_GAP, [&](size_t i) {
+        return 32 + int(wrapText(msgs[i].text, BUBBLE_LINE_CHARS).size()) * BUBBLE_LINE_H;
+    });
 }
 
 static std::string formatLastMessageTime(uint32_t nowUnix, uint32_t msgTimestamp, const char* msgTimeStr) {
@@ -385,7 +287,7 @@ static size_t conversationPageSize() {
 
 void ViewChat::drawConversationList(M5GFX& gfx) {
     const int top = viewTop();
-    gfx.fillRect(0, top, 480, viewHeight(), TFT_WHITE);
+    gfx.fillRect(0, top, viewWidth(), viewHeight(), TFT_WHITE);
 
     auto items = getConversationList();
 
@@ -403,16 +305,13 @@ void ViewChat::drawConversationList(M5GFX& gfx) {
     gfx.drawString("CHAT", 18, top + VIEW_HEADER_HEIGHT / 2);
 
     // Page indicator [P/N] on the top right
-    char pageText[16];
-    snprintf(pageText, sizeof(pageText), "[%d/%d]", s_listPage, totalPages);
-    gfx.setTextDatum(textdatum_t::middle_right);
-    gfx.drawString(pageText, 466, top + VIEW_HEADER_HEIGHT / 2);
+    drawPageNumber(gfx, s_listPage, totalPages);
 
     if (items.empty()) {
         gfx.setTextColor(TFT_BLACK, TFT_WHITE);
         gfx.setTextDatum(textdatum_t::middle_center);
         gfx.setTextSize(2);
-        gfx.drawString("No conversations", 240, 320);
+        gfx.drawString("No conversations", viewWidth() / 2, 320);
         return;
     }
 
@@ -425,8 +324,9 @@ void ViewChat::drawConversationList(M5GFX& gfx) {
         const auto& it = items[i];
         const auto timeLabel = formatLastMessageTime(now, it.lastTimestamp, it.timeStr);
         int cardH = CONV_CARD_H;
-        gfx.drawRoundRect(14, y, 452, cardH, 6, TFT_BLACK);
-        gfx.fillRoundRect(16, y + 2, 448, cardH - 4, 4, TFT_WHITE);
+        markRow(gfx, int(i - startIdx), y, cardH);
+        gfx.drawRoundRect(14, y, viewWidth() - 28, cardH, 6, TFT_BLACK);
+        gfx.fillRoundRect(16, y + 2, viewWidth() - 32, cardH - 4, 4, TFT_WHITE);
 
         gfx.setTextColor(TFT_BLACK, TFT_WHITE);
         gfx.setTextDatum(textdatum_t::middle_left);
@@ -463,7 +363,7 @@ void ViewChat::drawConversationList(M5GFX& gfx) {
         // Top-bar style unread badge [N]: width follows the text (+ padding), right-aligned so a
         // 2-3 digit count can never spill out of the box or touch the timestamp. A crowded row
         // (long channel label) collapses the count to 9+ / 99+ instead of squeezing the timestamp.
-        int timeX = 452;
+        int timeX = viewWidth() - 28;
         if (it.unread > 0) {
             char bStr[8];
             if (it.unread > 99) snprintf(bStr, sizeof(bStr), "99+");
@@ -472,12 +372,12 @@ void ViewChat::drawConversationList(M5GFX& gfx) {
             int bw = gfx.textWidth(bStr) + 12;
             const int timeW = (!timeLabel.empty()) ? gfx.textWidth(timeLabel.c_str()) : 0;
             const int labelEnd = 26 + gfx.textWidth(label);
-            if (it.unread > 9 && labelEnd + 8 + timeW + 8 + bw > 456) {
+            if (it.unread > 9 && labelEnd + 8 + timeW + 8 + bw > viewWidth() - 24) {
                 snprintf(bStr, sizeof(bStr), "9+");
                 bw = gfx.textWidth(bStr) + 12;
             }
             const int bh = 26;
-            const int bx = 456 - bw;
+            const int bx = viewWidth() - 24 - bw;
             const int by = y + (cardH - bh) / 2;
             gfx.fillRoundRect(bx, by, bw, bh, 4, TFT_BLACK);
             gfx.setTextColor(TFT_WHITE, TFT_BLACK);
@@ -500,7 +400,7 @@ void ViewChat::drawConversationList(M5GFX& gfx) {
 
 void ViewChat::drawChatMessages(M5GFX& gfx) {
     const int top = viewTop();
-    gfx.fillRect(0, top, 480, viewHeight(), TFT_WHITE);
+    gfx.fillRect(0, top, viewWidth(), viewHeight(), TFT_WHITE);
 
     // Messages for active conversation
     std::vector<ChatMessage> msgs;
@@ -510,8 +410,8 @@ void ViewChat::drawChatMessages(M5GFX& gfx) {
         msgs = MeshService::getInstance().getDirectMessages(s_activeTargetNode);
     }
 
-    auto pageStarts = computeChatPageStarts(msgs);
-    int totalPages = (int)pageStarts.size();
+    const auto pages = computeChatPages(msgs);
+    int totalPages = (int)pages.size();
     if (s_currentPage < 1 || s_currentPage > totalPages) {
         s_currentPage = totalPages;
     }
@@ -536,22 +436,21 @@ void ViewChat::drawChatMessages(M5GFX& gfx) {
     gfx.drawString(headerText, 18, top + VIEW_HEADER_HEIGHT / 2);
 
     // Page indicator [P/N] on the top right (aligned with the bubbles' right edge)
-    char pageText[16];
-    snprintf(pageText, sizeof(pageText), "[%d/%d]", s_currentPage, totalPages);
-    gfx.setTextDatum(textdatum_t::middle_right);
-    gfx.drawString(pageText, 466, top + VIEW_HEADER_HEIGHT / 2);
+    drawPageNumber(gfx, s_currentPage, totalPages);
 
     if (msgs.empty()) {
         gfx.setTextColor(TFT_BLACK, TFT_WHITE);
         gfx.setTextDatum(textdatum_t::middle_center);
         gfx.setTextSize(2);
-        gfx.drawString("No messages", 240, 300);
-        gfx.drawString("Tap the bar below to write", 240, 330);
+        gfx.drawString("No messages", viewWidth() / 2, 300);
+        gfx.drawString("Tap the bar below to write", viewWidth() / 2, 330);
     } else {
-        size_t startIdx = pageStarts[(size_t)(s_currentPage - 1)];
-        size_t endIdx = (s_currentPage < totalPages) ? pageStarts[(size_t)s_currentPage] : msgs.size();
+        const auto& page = pages[s_currentPage - 1];
+        const size_t startIdx = page.first;
+        const size_t endIdx = page.end;
 
-        int curY = viewBodyTop();
+        int curY = s_currentPage == totalPages && totalPages > 1
+            ? std::max(viewBodyTop(), chatBottom() - page.height) : viewBodyTop();
         for (size_t i = startIdx; i < endIdx; ++i) {
             const auto& msg = msgs[i];
             auto lines = wrapText(msg.text, BUBBLE_LINE_CHARS);
@@ -577,13 +476,13 @@ void ViewChat::drawChatMessages(M5GFX& gfx) {
             gfx.setTextSize(2);
             int contentW = 0;
             for (const auto& line : lines) {
-                contentW = std::max(contentW, gfx.textWidth(line.c_str()));
+                contentW = std::max(contentW, int(ChatText::cells(line) * 12));
             }
             gfx.setTextSize(1);
             int headW = gfx.textWidth(headLeft) + 12 + gfx.textWidth(timeStr);
             if (msg.isOutgoing) headW += 20; // room for the single/double check or the error icon
             int boxW = std::min(BUBBLE_MAX_W, std::max(contentW, headW) + 2 * BUBBLE_PAD_X);
-            int boxX = msg.isOutgoing ? (480 - CHAT_SIDE_MARGIN - boxW) : CHAT_SIDE_MARGIN;
+            int boxX = msg.isOutgoing ? (viewWidth() - CHAT_SIDE_MARGIN - boxW) : CHAT_SIDE_MARGIN;
             int boxY = curY;
 
             // Bubble: outgoing light gray, incoming white, each with a 1 px black border.
@@ -604,6 +503,9 @@ void ViewChat::drawChatMessages(M5GFX& gfx) {
             if (msg.isOutgoing && msg.isFailed) {
                 gfx.drawString(timeStr, headRight - 16, boxY + BUBBLE_HEAD_Y);
                 drawErrorIcon(gfx, headRight - 11, boxY + BUBBLE_HEAD_Y, TFT_BLACK);
+            } else if (msg.isOutgoing && msg.deliveryUnknown) {
+                gfx.drawString(timeStr, headRight - 16, boxY + BUBBLE_HEAD_Y);
+                gfx.drawString("?", headRight, boxY + BUBBLE_HEAD_Y);
             } else if (msg.isOutgoing && msg.isSending) {
                 gfx.drawString(timeStr, headRight - 16, boxY + BUBBLE_HEAD_Y);
                 gfx.drawString("...", headRight, boxY + BUBBLE_HEAD_Y);
@@ -625,7 +527,7 @@ void ViewChat::drawChatMessages(M5GFX& gfx) {
             gfx.setTextDatum(textdatum_t::top_left);
             gfx.setTextSize(2);
             for (size_t l = 0; l < lines.size(); ++l) {
-                gfx.drawString(lines[l].c_str(), textX, boxY + BUBBLE_TEXT_Y + (int)l * BUBBLE_LINE_H);
+                drawTextCells(gfx, lines[l], textX, boxY + BUBBLE_TEXT_Y + 9 + (int)l * BUBBLE_LINE_H);
             }
 
             curY += boxH + BUBBLE_GAP;
@@ -633,9 +535,9 @@ void ViewChat::drawChatMessages(M5GFX& gfx) {
     }
 
     const int composeY = composeTop();
-    gfx.drawFastHLine(0, composeY, 480, TFT_BLACK);
-    gfx.drawRoundRect(CHAT_SIDE_MARGIN, composeY + 8, COMPOSE_BOX_W, 48, 6, TFT_BLACK);
-    gfx.fillRoundRect(CHAT_SIDE_MARGIN + 2, composeY + 10, COMPOSE_BOX_W - 4, 44, 4, TFT_LIGHTGRAY);
+    gfx.drawFastHLine(0, composeY, viewWidth(), TFT_BLACK);
+    gfx.drawRoundRect(CHAT_SIDE_MARGIN, composeY + 8, composeWidth(), 48, 6, TFT_BLACK);
+    gfx.fillRoundRect(CHAT_SIDE_MARGIN + 2, composeY + 10, composeWidth() - 4, 44, 4, TFT_LIGHTGRAY);
     gfx.setTextColor(TFT_BLACK, TFT_LIGHTGRAY);
     gfx.setTextDatum(textdatum_t::middle_left);
     gfx.setTextSize(2);
@@ -756,7 +658,7 @@ bool ViewChat::scrollPage(int8_t direction) {
     } else {
         msgs = MeshService::getInstance().getDirectMessages(s_activeTargetNode);
     }
-    const int totalPages = (int)computeChatPageStarts(msgs).size();
+    const int totalPages = (int)computeChatPages(msgs).size();
     if (s_currentPage < 1) s_currentPage = totalPages;
     if (s_currentPage > totalPages) s_currentPage = totalPages;
     const int next = s_currentPage + ((direction > 0) ? 1 : -1);
@@ -790,7 +692,7 @@ bool ViewChat::handleChatTouch(const TouchEvent& ev) {
         } else {
             msgs = MeshService::getInstance().getDirectMessages(s_activeTargetNode);
         }
-        int totalPages = (int)computeChatPageStarts(msgs).size();
+        int totalPages = (int)computeChatPages(msgs).size();
         if (s_currentPage < totalPages) {
             s_currentPage++;
             UIEngine::getInstance().requestFullRefresh();
@@ -808,7 +710,7 @@ bool ViewChat::handleChatTouch(const TouchEvent& ev) {
     }
 
     // 4. Tap Compose Bar (with vertical padding around the box)
-    if (ev.x >= CHAT_SIDE_MARGIN && ev.x < CHAT_SIDE_MARGIN + COMPOSE_BOX_W &&
+    if (ev.x >= CHAT_SIDE_MARGIN && ev.x < CHAT_SIDE_MARGIN + composeWidth() &&
         ev.y >= composeTop() - 4 && ev.y < viewBottom() - 1) {
         if (s_mode == ChatMode::ChannelChat) {
             const std::string preset = s_activeChannelPreset;
@@ -838,6 +740,27 @@ bool ViewChat::handleTouch(const TouchEvent& ev) {
     } else {
         return handleChatTouch(ev);
     }
+}
+
+void ViewChat::onKey(Keyboard::Key key) {
+    bool enter = key.code == 40 || key.code == 88;
+    if (s_mode != ChatMode::ConversationList) {
+        if (enter || !key.italian().empty()) {
+            handleChatTouch(keyboardClick(120, composeTop() + 20));
+            if (!enter && UIEngine::getInstance().isKeyboardOpen())
+                UIEngine::getInstance().editKeyboard(key);
+        } else ViewBase::onKey(key);
+        return;
+    }
+    int rows = int(conversationPageSize());
+    const int total = int(getConversationList().size());
+    int n = std::min(rows, total - (s_listPage - 1) * rows);
+    if (moveListCursor(key, n, viewBodyTop(), CONV_CARD_STEP, CONV_CARD_H, rows,
+                       s_listPage > 1, s_listPage * rows < total)) return;
+    else if (enter && n > 0) {
+        _keyRow = std::min(n - 1, std::max(0, _keyRow));
+        handleListTouch(keyboardClick(120, viewBodyTop() + _keyRow * CONV_CARD_STEP + 10));
+    } else ViewBase::onKey(key);
 }
 
 } // namespace MonoMesh

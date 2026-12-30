@@ -1,9 +1,16 @@
+#include "settings_service.h"
+#include "views/view_notes.h"
+#if MONOMESH_HAS_LORA
+#include "adsb_service.h"
+#endif
 #include "bsp_papermono.h"
 #include "mic_recorder.h"
 #include "alarm_service.h"
 #include "clock_mode.h"
 #include "epd_driver.h"
+#if MONOMESH_HAS_LORA
 #include "mesh_service.h"
+#endif
 #include "connectivity_service.h"
 #include "storage_manager.h"
 #include <esp_log.h>
@@ -11,6 +18,7 @@
 #include <esp_timer.h>
 #include <driver/gpio.h>
 #include <driver/rtc_io.h>
+#include <utility/imu/BMI270_Class.hpp>
 
 static constexpr const char* TAG = "MonoMesh-BSP";
 
@@ -91,8 +99,10 @@ bool BSP::init(uint8_t initialBrightness) {
     auto micCfg = M5.Mic.config();
     micCfg.over_sampling = 1;
     micCfg.magnification = 2;
-    micCfg.dma_buf_len = 256;
-    micCfg.dma_buf_count = 32; // absorb brief SD write stalls without losing samples
+    // Keep only the I2S ring in DMA-capable RAM. The recorder already buffers
+    // four seconds of audio in PSRAM for long FAT writes.
+    micCfg.dma_buf_len = 128;
+    micCfg.dma_buf_count = 8;
     M5.Mic.config(micCfg);
 
     // Immediately enforce desired brightness to eliminate the 100% startup flash
@@ -147,9 +157,11 @@ bool BSP::init(uint8_t initialBrightness) {
         bool initFlag = false;
         _pm1.btnGetFlag(&initFlag);
 
+#if MONOMESH_HAS_LORA
         // MeshService controls the LoRa rail after loading its power preference.
         _loraPowerConfigured = _pm1.gpioSet(PM1Pins::LORA_EN, M5PM1_GPIO_MODE_OUTPUT, 0,
                                             M5PM1_GPIO_PULL_NONE, M5PM1_GPIO_DRIVE_PUSHPULL) == M5PM1_OK;
+#endif
     } else {
         ESP_LOGE(TAG, "M5PM1 PMIC init failed!");
     }
@@ -188,6 +200,7 @@ bool BSP::init(uint8_t initialBrightness) {
         _ioe1.pinMode(IOEPins::TOUCH_RST, OUTPUT);
         _ioe1.setDriveMode(IOEPins::TOUCH_RST, M5IOE1_DRIVE_PUSHPULL);
 
+#if MONOMESH_HAS_LORA
         // LoRa Control (Reset and Antenna Switch)
         _ioe1.pinMode(IOEPins::LORA_ANT_SW, OUTPUT);
         _ioe1.setDriveMode(IOEPins::LORA_ANT_SW, M5IOE1_DRIVE_PUSHPULL);
@@ -196,6 +209,7 @@ bool BSP::init(uint8_t initialBrightness) {
         _ioe1.pinMode(IOEPins::LORA_NRST, OUTPUT);
         _ioe1.setDriveMode(IOEPins::LORA_NRST, M5IOE1_DRIVE_PUSHPULL);
         _ioe1.digitalWrite(IOEPins::LORA_NRST, LOW);
+#endif
 
         // Hardware Reset Sequences
         // EPD reset pulse
@@ -246,6 +260,7 @@ bool BSP::init(uint8_t initialBrightness) {
     return _pm1Ready;
 }
 
+#if MONOMESH_HAS_LORA
 bool BSP::setLoRaPower(bool enabled) {
     if (!_loraPowerConfigured) return false;
     if (_ioe1Ready) _ioe1.digitalWrite(IOEPins::LORA_NRST, LOW);
@@ -257,6 +272,7 @@ bool BSP::setLoRaPower(bool enabled) {
     }
     return true;
 }
+#endif
 
 void BSP::setFrontlight(uint8_t brightnessPercent) {
     if (brightnessPercent > 100) brightnessPercent = 100;
@@ -473,6 +489,17 @@ bool BSP::checkPowerButton() {
 }
 
 void BSP::powerOff(const char* label) {
+#if MONOMESH_HAS_LORA
+    if (!AdsbService::getInstance().stopForPower()) {
+        _adsbPowerOffPending = true;
+        snprintf(_adsbPowerOffLabel, sizeof(_adsbPowerOffLabel), "%s", label ? label : "Power Off");
+        return;
+    }
+#endif
+    // Stop taking packets before doing filesystem/NVS work on the main loop.
+    SettingsService::getInstance().saveConfig();
+    if (!AlarmService::getInstance().flushPending()) return;
+    if (!ViewNotes::prepareUnmount(2000, true)) return;
     if (!StorageManager::getInstance().unmountSd()) return;
     ESP_LOGI(TAG, "Entering Sleep / Power Off: %s", label ? label : "Power Off");
 
@@ -493,6 +520,16 @@ void BSP::powerOff(const char* label) {
 // Battery protection path: unlike the user-initiated power off this one is not optional, so it says
 // why the board is going away. The RTC keeps running on the PM1 always-on domain (~20 uA).
 void BSP::lowBatteryShutdown() {
+#if MONOMESH_HAS_LORA
+    if (!AdsbService::getInstance().stopForPower()) {
+        _adsbLowBatteryPending = true;
+        return;
+    }
+#endif
+    SettingsService::getInstance().saveConfig();
+    // Best effort only: a full NVS must not defeat battery protection.
+    AlarmService::getInstance().flushPending();
+    ViewNotes::prepareUnmount(2000, true);
     if (!StorageManager::getInstance().unmountSd()) return;
     BatteryState bs = getBatteryState();
     ESP_LOGW(TAG, "Battery critically low (%d mV, %d%%): shutting down (RTC stays powered)",
@@ -541,13 +578,17 @@ void BSP::shutdownHardware() {
     setLed(0, 0);
 
     ConnectivityService::getInstance().suspend();
+#if MONOMESH_HAS_LORA
     setLoRaPower(false);
+#endif
 
     // Disable EPD 3.3V, Touch VDD and TF Card rail
     if (_ioe1Ready) {
         _ioe1.digitalWrite(IOEPins::EPD_3V3_EN, LOW);
         _ioe1.digitalWrite(IOEPins::TOUCH_VDD_EN, LOW);
+#if MONOMESH_HAS_LORA
         _ioe1.digitalWrite(IOEPins::LORA_ANT_SW, LOW);
+#endif
         _ioe1.digitalWrite(IOEPins::TF_EN, LOW);
     }
 
@@ -609,8 +650,7 @@ void BSP::redrawLowPowerScreen() {
     if (_powerMode == PowerMode::None) return;
     const bool clock = (_powerMode == PowerMode::Clock || _powerMode == PowerMode::StandbyClock);
     if (clock) {
-        ClockMode::getInstance().drawFace(MeshService::getInstance().getClockLandscape(),
-                                          MeshService::getInstance().getClockFlip180());
+        ClockMode::getInstance().drawFace();
     } else {
         drawStandbyScreen();
     }
@@ -618,11 +658,26 @@ void BSP::redrawLowPowerScreen() {
 
 void BSP::enterLowPower(PowerMode mode) {
     if (_powerMode != PowerMode::None || mode == PowerMode::None) return;
+#if MONOMESH_HAS_LORA
+    if (!AdsbService::getInstance().stopForPower()) {
+        _adsbPendingMode = mode;
+        return;
+    }
+#else
+    if (mode == PowerMode::StandbyClock) mode = PowerMode::Clock;
+#endif
+    SettingsService::getInstance().saveConfig();
+    if (!AlarmService::getInstance().flushPending()) return;
+    if (!ViewNotes::prepareUnmount(2000, true)) return;
     if (!StorageManager::getInstance().unmountSd()) return;
     const bool clock = (mode == PowerMode::Clock || mode == PowerMode::StandbyClock);
+#if MONOMESH_HAS_LORA
     ESP_LOGI(TAG, "Entering %s mode...",
              (mode == PowerMode::Standby) ? "Standby Listening" :
              (mode == PowerMode::Clock) ? "Clock (radio off)" : "Standby+Clock (radio listening)");
+#else
+    ESP_LOGI(TAG, "Entering %s mode", clock ? "Clock" : "Standby");
+#endif
     // Diagnosis trail for the standby reports: mode, battery and PM1 latch at
     // the moment the device goes idle (see the boot counter in main.cpp).
     const BatteryState bs = getBatteryState();
@@ -642,8 +697,8 @@ void BSP::enterLowPower(PowerMode mode) {
     EPDDriver::getInstance().resetPartialCounter();
 
     if (clock) {
-        ClockMode::getInstance().drawFace(MeshService::getInstance().getClockLandscape(),
-                                          MeshService::getInstance().getClockFlip180());
+        ClockMode::getInstance().reset();
+        ClockMode::getInstance().drawFace();
     } else {
         drawStandbyScreen();
     }
@@ -674,11 +729,13 @@ void BSP::enterLowPower(PowerMode mode) {
     // The press that opened the mode must not come back as a wake request.
     _pm1BtnLatch = false;
 
+#if MONOMESH_HAS_LORA
     // The Clock mode leaves the radio out of the picture on purpose: park it before idling the rails
     // so it is not left receiving while its neighbours disappear.
     if (mode == PowerMode::Clock) {
         MeshService::getInstance().suspendRadio();
     }
+#endif
 
     // Idle the peripherals only now that the display work and the button drain are done: the EPD
     // rail stays on (power-cycling it would lose the panel config), while the SD rail is cut after
@@ -700,8 +757,7 @@ void BSP::exitLowPower(uint8_t restoreBrightness) {
     _powerMode = PowerMode::None;
 
     if (clock) {
-        // The UI is portrait only: undo the clock rotation and forget the drawn time.
-        ClockMode::getInstance().reset();
+        // The UI is portrait only.
         M5.Display.setRotation(0);
     }
 
@@ -726,13 +782,71 @@ void BSP::exitLowPower(uint8_t restoreBrightness) {
 
 // ---- Low-power peripheral rail management ----
 
+bool BSP::readClockAcceleration(float& x, float& y, float& z) {
+    if (!startAcceleration()) return false;
+    delay(85);
+    const bool sampled = readAcceleration(x, y, z);
+    return stopAcceleration() && sampled;
+}
+
+bool BSP::startAcceleration() {
+    using Imu = m5::BMI270_Class;
+    constexpr uint8_t address = I2CAddr::IMU_BMI270;
+    static Imu imu(address, I2C_FREQ_FAST, &M5.In_I2C);
+    if (!_accelerationReady && imu.begin()) {
+        const uint8_t status = M5.In_I2C.readRegister8(address, Imu::INTERNAL_STATUS_ADDR, I2C_FREQ_FAST);
+        _accelerationReady = (status & 0x0F) == 0x01;
+    }
+    if (_accelerationReady && M5.In_I2C.writeRegister8(address, Imu::PWR_CONF_ADDR, 0, I2C_FREQ_FAST)) {
+        delayMicroseconds(450);
+        // BMI270 normal filtering, 100 Hz, +/-8 g (4096 LSB/g). M5Unified's
+        // begin also probes an auxiliary magnetometer, which the Paper lacks.
+        if (M5.In_I2C.writeRegister8(address, Imu::IF_CONF_ADDR, 0, I2C_FREQ_FAST) &&
+            M5.In_I2C.writeRegister8(address, Imu::ACC_CONF_ADDR, 0xA8, I2C_FREQ_FAST) &&
+            M5.In_I2C.writeRegister8(address, 0x41, 0x02, I2C_FREQ_FAST) &&
+            M5.In_I2C.writeRegister8(address, Imu::PWR_CTRL_ADDR, 0x04, I2C_FREQ_FAST)) return true;
+    }
+    M5.In_I2C.writeRegister8(address, Imu::PWR_CTRL_ADDR, 0, I2C_FREQ_FAST);
+    M5.In_I2C.writeRegister8(address, Imu::PWR_CONF_ADDR, 1, I2C_FREQ_FAST);
+    _accelerationReady = false;
+    ESP_LOGW(TAG, "BMI270 accelerometer initialization failed");
+    return false;
+}
+
+bool BSP::stopAcceleration() {
+    using Imu = m5::BMI270_Class;
+    constexpr uint8_t address = I2CAddr::IMU_BMI270;
+    const bool stopped = M5.In_I2C.writeRegister8(address, Imu::PWR_CTRL_ADDR, 0, I2C_FREQ_FAST);
+    const bool suspended = M5.In_I2C.writeRegister8(address, Imu::PWR_CONF_ADDR, 1, I2C_FREQ_FAST);
+    if (!stopped || !suspended) _accelerationReady = false;
+    return stopped && suspended;
+}
+
+bool BSP::readAcceleration(float& x, float& y, float& z) {
+    using Imu = m5::BMI270_Class;
+    constexpr uint8_t address = I2CAddr::IMU_BMI270;
+    // Read the coherent XYZ burst after warm-up. STATUS.drdy_acc is a
+    // transient event, not a validity check for the last filtered sample.
+    uint8_t data[6] = {};
+    if (!M5.In_I2C.readRegister(address, Imu::ACC_X_LSB_ADDR, data, sizeof(data), I2C_FREQ_FAST)) {
+        _accelerationReady = false;
+        ESP_LOGW(TAG, "BMI270 XYZ read failed");
+        return false;
+    }
+    const auto toG = [](const uint8_t* bytes) {
+        const int16_t raw = static_cast<int16_t>(bytes[0] | (uint16_t(bytes[1]) << 8));
+        return raw / 4096.0f;
+    };
+    x = toG(data);
+    y = toG(data + 2);
+    z = toG(data + 4);
+    return true;
+}
+
 void BSP::lowPowerPeripheralsOff() {
     // The touch controller is deliberately NOT hibernated: after a hibernate/wake cycle it left the
     // panel unresponsive (the device could not be woken from standby), and it can always be polled
     // through M5Unified this way. It costs a couple of mA, reliability comes first.
-    // BMI270 accelerometer/gyro: suspend sampling (PWR_CTRL = 0x00). We never use the IMU.
-    bool imuOk = M5.In_I2C.writeRegister8(I2CAddr::IMU_BMI270, 0x7D, 0x00, I2C_FREQ_SAFE);
-
     // enterLowPower() closed the FAT before committing to this transition.
     if (_ioe1Ready) {
         _ioe1.digitalWrite(IOEPins::TF_EN, LOW);
@@ -757,7 +871,7 @@ void BSP::lowPowerPeripheralsOff() {
                  "(mask bit set = ignored; button line unmasked wakes the board)",
                  gpioMask, sysMask, btnMask);
     }
-    ESP_LOGI(TAG, "Low-power peripherals idled (SD rail off, IMU suspend=%d, PM1 IRQ armed)", imuOk ? 1 : 0);
+    ESP_LOGI(TAG, "Low-power peripherals idled (SD rail off, PM1 IRQ armed)");
 }
 
 void BSP::lowPowerPeripheralsOn() {
@@ -766,9 +880,7 @@ void BSP::lowPowerPeripheralsOn() {
         delay(50);
     }
     StorageManager::getInstance().remountSd();
-    // BMI270: re-enable accelerometer + gyroscope
-    bool imuOk = M5.In_I2C.writeRegister8(I2CAddr::IMU_BMI270, 0x7D, 0x06, I2C_FREQ_SAFE);
-    ESP_LOGI(TAG, "Low-power peripherals restored (IMU resume=%d, SD=%d)", imuOk ? 1 : 0,
+    ESP_LOGI(TAG, "Low-power peripherals restored (SD=%d)",
              StorageManager::getInstance().isSdMounted() ? 1 : 0);
 }
 
@@ -845,9 +957,13 @@ esp_sleep_wakeup_cause_t BSP::lowPowerLightSleep(uint32_t maxSleepMs, bool butto
     static uint32_t s_cycleCount = 0;
     uint32_t sleptMs = millis() - before;
     if (sleptMs < 100 || (++s_cycleCount % 20) == 0) {
+#if MONOMESH_HAS_LORA
         ESP_LOGI(TAG, "Low-power sleep cycle: %u ms asleep, cause=%d, lines DIO1=%d KEY1=%d KEY2=%d PM1=%d",
                  (unsigned)sleptMs, (int)cause, digitalRead(Pins::LORA_DIO1), digitalRead(Pins::KEY1),
                  digitalRead(Pins::KEY2), digitalRead(Pins::PM1_IRQ));
+#else
+        ESP_LOGI(TAG, "Sleep: %u ms, cause=%d", (unsigned)sleptMs, (int)cause);
+#endif
     } else if (cause != ESP_SLEEP_WAKEUP_TIMER) {
         // A non-timer wake (button/GPIO) is always worth a line: it is the path
         // the standby diagnosis cares about.
@@ -895,6 +1011,8 @@ bool BSP::buzzerEventAllowed(BuzzerEvent ev) const {
 }
 
 void BSP::beep(uint16_t freqHz, uint16_t durationMs, BuzzerEvent ev) {
+    // Keep local clicks and notifications out of recordings. Alarms use alarmTone().
+    if (MicRecorder::getInstance().busy()) return;
     if (_buzzerVolume == 0) return;
     if (!buzzerEventAllowed(ev)) return;
 
@@ -1051,6 +1169,18 @@ void BSP::disarmRtcAlarm() {
 }
 
 void BSP::update() {
+#if MONOMESH_HAS_LORA
+    if ((_adsbLowBatteryPending || _adsbPowerOffPending || _adsbPendingMode != PowerMode::None) &&
+        AdsbService::getInstance().stopForPower()) {
+        const auto mode = _adsbPendingMode;
+        const bool low = _adsbLowBatteryPending, off = _adsbPowerOffPending;
+        _adsbPendingMode = PowerMode::None;
+        _adsbLowBatteryPending = _adsbPowerOffPending = false;
+        if (low) lowBatteryShutdown();
+        else if (off) powerOff(_adsbPowerOffLabel);
+        else enterLowPower(mode);
+    }
+#endif
     const uint32_t now = millis();
     // Signed differences: "now >= deadline" misbehaves across the millis() wrap (~49 days of
     // uptime) - the buzzer/LED would fire early or stay stuck until the next wrap.

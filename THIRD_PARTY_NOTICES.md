@@ -36,3 +36,12 @@ MonoMesh is an independent implementation interoperable with the
 [Meshtastic](https://meshtastic.org/) wire protocol; the official firmware is
 distributed under the GNU GPL v3. "Meshtastic" is a trademark of Meshtastic
 LLC; this project is neither affiliated with nor endorsed by Meshtastic LLC.
+
+## Experimental ADS-B receiver
+
+The receive-only sampler/decoder in `src/adsb/upstream` comes from
+[antirez/sx1262-adsb](https://github.com/antirez/sx1262-adsb/tree/3c1c6f36d9482191e26dd9fd949fda4327ce9b5a),
+Copyright (c) 2026 Salvatore Sanfilippo, under the
+[MIT License](src/adsb/upstream/LICENSE). Its spectral-scan patch includes code
+Copyright (c) 2019 Semtech S.A.; see the
+[three-clause BSD notice](src/adsb/upstream/SEMTECH_NOTICE.txt).

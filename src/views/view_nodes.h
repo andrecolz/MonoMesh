@@ -12,12 +12,14 @@ public:
 
     void onEnter() override;
     void draw(M5GFX& gfx) override;
+    void onKey(Keyboard::Key key) override;
     bool handleTouch(const TouchEvent& ev) override;
     bool hasModal() const override { return _modalOpen || _tracerouteOpen; }
     void update() override;
     bool scrollPage(int8_t direction) override;
 
 private:
+    int _action = 0;
     int _currentPage = 1;
     uint32_t _selectedNodeNum = 0;
     bool _modalOpen = false;

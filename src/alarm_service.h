@@ -35,10 +35,11 @@ public:
     // already performs anyway for the status bar).
     void update();
 
-    // Low-power loop: same as update(), but the RTC is read at most every LOW_POWER_POLL_MS. The
-    // light-sleep slices already wake the CPU every 100 ms (standby) or at the minute boundary
-    // (clock), so this is the only added cost of the alarm feature and it is negligible.
+    // Regular polling stays throttled in the short standby sleep slices.
     void pollLowPower();
+    // Always check the minute used for a long Clock sleep, even inside the poll throttle.
+    // Returns the RTC second from that very sample, or -1 for an invalid clock.
+    int checkBeforeClockSleep();
 
     bool isRinging() const { return _ringing; }
     const char* ringingName() const;
@@ -51,8 +52,9 @@ public:
     bool updateAlarm(size_t index, const AlarmRecord& a);
     bool removeAlarm(size_t index);
     bool setEnabled(size_t index, bool enabled);
-    // Persist now (the editor debounces its own saves and calls this on exit).
-    void save();
+    // No writes for a clean list. A failed write stays pending for a later retry.
+    bool flushPending();
+    bool saveFailed() const { return _saveFailed; }
 
     // Single ringtone note for the editor preview (does not loop).
     void previewTone(AlarmTone tone);
@@ -89,7 +91,7 @@ private:
         uint16_t offMs;
     };
 
-    void checkNow();
+    int checkNow();
     bool queueMatches(int y, int mo, int d, int weekday, int hour, int minute, bool requirePowerWake);
     void startNext();
     void saveFiredMinutes();
@@ -100,6 +102,9 @@ private:
     static void sanitize(AlarmRecord& a);
 
     std::vector<AlarmRecord> _alarms;
+    bool _savePending = false;
+    bool _saveFailed = false;
+    uint32_t _saveAtMs = 0;
     bool _ringing = false;
     size_t _ringingIndex = 0;
     uint32_t _lastPollMs = 0;

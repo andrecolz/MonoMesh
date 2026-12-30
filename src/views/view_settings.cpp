@@ -1,5 +1,10 @@
+#include "../settings_service.h"
+#include "../firmware_version.h"
+#include "../ble_devices.h"
 #include "view_settings.h"
+#if MONOMESH_HAS_LORA
 #include "../mesh_service.h"
+#endif
 #include "../bsp_papermono.h"
 #include "../epd_driver.h"
 #include "../storage_manager.h"
@@ -15,6 +20,7 @@ namespace MonoMesh {
 using namespace SWSettings;
 
 // ---------------------------------------------------------------- local tables
+#if MONOMESH_HAS_LORA
 static const int8_t TX_POWERS[] = {13, 14, 17, 20, 22};
 static constexpr int NUM_TX_POWERS = 5;
 
@@ -29,9 +35,15 @@ static constexpr int NUM_PRESETS = 7;
 
 static const char* BUZZER_LABELS[] = {"ALL", "NOTIFICATIONS", "DIRECT MSG", "SYSTEM ONLY", "DISABLED"};
 static constexpr int NUM_BUZZER_MODES = 5;
+#else
+static const char* BUZZER_LABELS[] = {"SYSTEM", "DISABLED"};
+static constexpr int NUM_BUZZER_MODES = 2;
+#endif
 
-static const char* CLOCK_LABELS[] = {"PORTRAIT", "LANDSCAPE", "PORTRAIT 180", "LANDSCAPE 180"};
-static constexpr int NUM_CLOCK_FACES = 4;
+static const char* CLOCK_LABELS[] = {"PORTRAIT", "LANDSCAPE", "PORTRAIT 180", "LANDSCAPE 180", "AUTO"};
+static constexpr int NUM_CLOCK_FACES = sizeof(CLOCK_LABELS) / sizeof(CLOCK_LABELS[0]);
+static constexpr int CLOCK_FACE_AUTO = NUM_CLOCK_FACES - 1;
+#if MONOMESH_HAS_LORA
 static const char* POWER_BTN_LABELS[] = {"POWER OFF", "STANDBY", "CLOCK", "CLOCK+RX"};
 static const char* ROLE_LABELS[] = {"CLIENT", "CLIENT MUTE", "ROUTER"};
 static const char* RBC_LABELS[] = {"ALL", "KNOWN ONLY", "OFF"};
@@ -49,31 +61,38 @@ static const uint32_t NB_VALUES[] = {0, 900, 1800, 3600, 7200, 21600};
 static const char* NB_LABELS[] = {"OFF", "15 MIN", "30 MIN", "1 HOUR", "2 HOURS", "6 HOURS"};
 static constexpr int NUM_NB = 6;
 
+#else
+static const char* POWER_BTN_LABELS[] = {"POWER OFF", "STANDBY", "CLOCK"};
+#endif
 // ---------------------------------------------------------------- page layouts
 // Single source of truth for both drawing and touch. The row indexes used by the handlers below
 // follow these tables.
 static constexpr const char* ROOT_LABELS[] = {
+#if MONOMESH_HAS_LORA
     "SYSTEM", "RADIO", "CHANNELS", "NODE", "MESH", "DATE & TIME", "STORAGE & INFO", "WI-FI", "BLUETOOTH"
+#else
+    "SYSTEM", "DATE & TIME", "STORAGE & INFO", "WI-FI", "BLUETOOTH"
+#endif
 };
 static constexpr int ROOT_COUNT = sizeof(ROOT_LABELS) / sizeof(ROOT_LABELS[0]);
+static_assert(ROOT_COUNT + 1 == int(ViewSettings::Page::Count), "Settings pages and drawer disagree");
 static_assert(STATUS_BAR_HEIGHT + VIEW_HEADER_MARGIN + VIEW_BODY_OFFSET +
               ROOT_COUNT * (ROOT_ROW_H + ROOT_GAP) - ROOT_GAP <= NAV_BAR_TOP,
               "Settings categories must fit above the navigation bar");
 
 static constexpr int WIFI_ACTION_OFFSET = 2 * (ROW_H + GAP);
-static constexpr int WIFI_ACTION_W = 118;
-static constexpr int WIFI_WPS_X = CONTENT_X + WIFI_ACTION_W + GAP;
-static constexpr int WIFI_SAVED_X = WIFI_WPS_X + WIFI_ACTION_W + GAP;
-static constexpr int WIFI_SAVED_W = CONTENT_X + CONTENT_W - WIFI_SAVED_X;
-static constexpr int WIFI_PANEL_OFFSET = WIFI_ACTION_OFFSET + ROW_H + GAP;
+static int WIFI_ACTION_W() { return landscape() ? 214 : 118; }
+static int WIFI_WPS_X() { return CONTENT_X + WIFI_ACTION_W() + GAP; }
+static int WIFI_SAVED_X() { return WIFI_WPS_X() + WIFI_ACTION_W() + GAP; }
+static int WIFI_SAVED_W() { return viewWidth() - CONTENT_X - WIFI_SAVED_X(); }
 static constexpr int WIFI_PANEL_HEADER_H = 38;
 static constexpr int WIFI_MESSAGE_H = 38;
 static constexpr int WIFI_NETWORK_H = 56;
 static constexpr int WIFI_PAGE_BUTTON_W = 48;
-static constexpr int WIFI_NEXT_X = CONTENT_X + CONTENT_W - WIFI_PAGE_BUTTON_W - GAP;
-static constexpr int WIFI_PREV_X = WIFI_NEXT_X - WIFI_PAGE_BUTTON_W - GAP;
-static int wifiActionY() { return viewBodyTop() + WIFI_ACTION_OFFSET; }
-static int wifiPanelY() { return viewBodyTop() + WIFI_PANEL_OFFSET; }
+static int WIFI_NEXT_X() { return viewWidth() - CONTENT_X - WIFI_PAGE_BUTTON_W - GAP; }
+static int WIFI_PREV_X() { return WIFI_NEXT_X() - WIFI_PAGE_BUTTON_W - GAP; }
+static int wifiActionY() { return viewBodyTop() + (landscape() ? ROW_H + GAP : WIFI_ACTION_OFFSET); }
+static int wifiPanelY() { return wifiActionY() + ROW_H + GAP; }
 
 static size_t wifiNetworksPerPage() {
     return (viewBottom() - wifiPanelY() - WIFI_PANEL_HEADER_H - WIFI_MESSAGE_H) / WIFI_NETWORK_H;
@@ -81,28 +100,43 @@ static size_t wifiNetworksPerPage() {
 
 static RowRect standardRow(int index) {
     RowRect row;
-    row.y = viewBodyTop() + index * (ROW_H + GAP);
+    row.column(index);
+    row.y = viewBodyTop() + (landscape() ? 0 : index * (ROW_H + GAP));
     return row;
+}
+
+static RowRect rootRow(int index) {
+    RowRect r;
+    r.column(index / 5);
+    r.h = landscape() ? 56 : ROOT_ROW_H;
+    r.y = viewBodyTop() + (landscape() ? index % 5 : index) * (r.h + ROOT_GAP);
+    return r;
 }
 
 static const RowDef SYSTEM_ROWS[] = {
     {RowKind::Slider, "Brightness"},     // 0
     {RowKind::Slider, "Volume"},         // 1
+#if MONOMESH_HAS_LORA
     {RowKind::Toggle, "LED notifications"}, // 2
+#else
+    {RowKind::Action, "Refresh screen"},
+#endif
     {RowKind::Toggle, "Map dark theme"}, // 3
     {RowKind::Value, "Buzzer mode"},     // 4
     {RowKind::Value, "Clock face"},      // 5
     {RowKind::Value, "Power button"},    // 6
     {RowKind::Toggle, "Status bar"},    // 7
-    {RowKind::Toggle, "Bottom bar"},    // 8
-    {RowKind::Toggle, "App drawer handle"} // 9
+    {RowKind::Toggle, "Auto-rotate"},   // 8
+    {RowKind::Toggle, "Bottom bar"},    // 9
+    {RowKind::Toggle, "Hide with keyboard"} // 10, or drawer handle with bar off
 };
 static constexpr int SYSTEM_N = sizeof(SYSTEM_ROWS) / sizeof(SYSTEM_ROWS[0]);
 
 static int systemRowCount() {
-    return MeshService::getInstance().showNavBar() ? SYSTEM_N - 1 : SYSTEM_N;
+    return SYSTEM_N;
 }
 
+#if MONOMESH_HAS_LORA
 static const RowDef RADIO_ROWS[] = {
     {RowKind::Value, "Region"},         // 0
     {RowKind::Value, "Preset"},         // 1
@@ -114,14 +148,14 @@ static const RowDef RADIO_ROWS[] = {
 };
 static constexpr int RADIO_N = 7;
 
-static constexpr int SLOT_BUTTON_Y = CONFIRM_Y + 120;
+static inline int SLOT_BUTTON_Y() { return CONFIRM_Y() + 120; }
 static constexpr int SLOT_BUTTON_W = 80;
 static constexpr int SLOT_BUTTON_H = 48;
 static constexpr int SLOT_STEPS[] = {-10, -1, 1, 10};
 static constexpr int SLOT_STEP_COUNT = sizeof(SLOT_STEPS) / sizeof(SLOT_STEPS[0]);
 
-static constexpr int slotButtonX(int i) {
-    return CONFIRM_X + 19 + i * (SLOT_BUTTON_W + 14);
+static int slotButtonX(int i) {
+    return CONFIRM_X() + 19 + i * (SLOT_BUTTON_W + 14);
 }
 
 static const RowDef CHANNEL_ROWS[] = {
@@ -155,6 +189,7 @@ static const RowDef MESH_ROWS[] = {
     {RowKind::Action, "Broadcast NodeInfo now"} // 6
 };
 static constexpr int MESH_N = 7;
+#endif
 
 static const RowDef DATETIME_ROWS[] = {
     {RowKind::Stepper, "Timezone"},  // 0
@@ -166,22 +201,32 @@ static constexpr int DATETIME_N = 4;
 
 static const RowDef STORAGE_ROWS[] = {
     {RowKind::SdCard, "SD card"},           // 0
+#if MONOMESH_HAS_LORA
     {RowKind::Action, "Save all to SD & NVS"}, // 1
     {RowKind::Action, "Clear chat history"},   // 2
     {RowKind::Action, "Clear discovered nodes"}, // 3
+#else
+    {RowKind::Action, "Save settings to NVS"},
+#endif
     {RowKind::Action, "Refresh screen"},       // 4
     {RowKind::Value, "Firmware update"},       // 5
     {RowKind::Info, "Memory"},                 // 6
+#if MONOMESH_HAS_LORA
     {RowKind::Info, "Radio counters"},         // 7
     {RowKind::Info, "Last RX / TX"},           // 8
     {RowKind::Info, "TX channel"}              // 9
+#endif
 };
-static constexpr int STORAGE_N = 10;
+static constexpr int STORAGE_N = sizeof(STORAGE_ROWS) / sizeof(STORAGE_ROWS[0]);
+static constexpr int REFRESH_ROW = MONOMESH_HAS_LORA ? 4 : 2;
+static constexpr int UPDATE_ROW = REFRESH_ROW + 1;
+static constexpr int MEMORY_ROW = UPDATE_ROW + 1;
 
 // The time/date pickers are shared with the alarm editor: geometry, drawing and hit-testing live in
 // settings_widgets.h (SWSettings::TimePicker / DatePicker).
 
 // ---------------------------------------------------------------- small helpers
+#if MONOMESH_HAS_LORA
 static void formatInterval(uint32_t sec, char* out, size_t cap) {
     if (sec == 0) {
         snprintf(out, cap, "OFF");
@@ -193,18 +238,25 @@ static void formatInterval(uint32_t sec, char* out, size_t cap) {
         snprintf(out, cap, "%uh %um", (unsigned)(sec / 3600), (unsigned)((sec % 3600) / 60));
     }
 }
+#endif
 
 static const char* powerModeLabel(uint8_t action) {
     switch (action) {
         case 0: return "POWER OFF";
         case 2: return "CLOCK";
+#if MONOMESH_HAS_LORA
         case 3: return "CLOCK+RX";
+#endif
         default: return "STANDBY";
     }
 }
 
 static const char* buzzerModeLabel(uint8_t mode) {
+#if MONOMESH_HAS_LORA
     return (mode < NUM_BUZZER_MODES) ? BUZZER_LABELS[mode] : "ALL";
+#else
+    return BUZZER_LABELS[mode == uint8_t(BSP::BuzzerMode::Disabled)];
+#endif
 }
 
 static const char* volumeLabel(uint8_t vol) {
@@ -220,26 +272,30 @@ static const char* volumeLabel(uint8_t vol) {
 // clamps on write, but the getter returns the raw byte, so the slider would position its knob past
 // the track. Clamp where the value enters the view.
 static uint8_t clampedFrontlight() {
-    const uint8_t fl = MeshService::getInstance().getFrontlight();
+    const uint8_t fl = SettingsService::getInstance().getFrontlight();
     return fl > 100 ? 100 : fl;
 }
 
 // Clock face selection index, shared by the value row and the picker: 0 = portrait, 1 = landscape,
 // 2 = portrait 180°, 3 = landscape 180°. The low bit is landscape, the high bit the 180° flip, so
 // CLOCK_LABELS can stay indexed by it.
-static int clockFaceIndex(const MeshService& ms) {
+static int clockFaceIndex(const SettingsService& ms) {
+    if (ms.getClockAuto()) return CLOCK_FACE_AUTO;
     return (ms.getClockLandscape() ? 1 : 0) | (ms.getClockFlip180() ? 2 : 0);
 }
 
+#if MONOMESH_HAS_LORA
 static int dutyIndexFromValue(int pct) {
     for (int i = 0; i < NUM_DUTY; ++i) {
         if (DUTY_VALUES[i] == pct) return i;
     }
     return -1; // value not in the list (e.g. hand-edited config.json): no row highlighted
 }
+#endif
 
 // ---------------------------------------------------------------- lifecycle
 void ViewSettings::onEnter() {
+    _keyRow = -1;
     _dragRow = -1;
     _sliderBrightness = clampedFrontlight();
     _sliderVolume = BSP::getInstance().getBuzzerVolume();
@@ -248,9 +304,10 @@ void ViewSettings::onEnter() {
 }
 
 void ViewSettings::onExit() {
+    _devices.deleteSprite();
     if (_savePending) {
         _savePending = false;
-        MeshService::getInstance().saveConfig(false);
+        SettingsService::getInstance().saveConfig(false);
     }
     _dragRow = -1;
     _arrowHeld = 0;
@@ -267,23 +324,79 @@ void ViewSettings::noteInteraction() {
     _lastInteractionMs = millis();
 }
 
+void ViewSettings::drawFocus(lgfx::LGFXBase& gfx) {
+    if (_keyRow >= 0) {
+        RowRect rows[20];
+        int n = keyboardRows(rows);
+        if (_keyRow < n) {
+            auto r = rows[_keyRow];
+            if ((_page == Page::Bluetooth || _page == Page::Wifi) && _keyRow >= 2 && _keyRow <= 4) {
+                gfx.drawRoundRect(r.x + 3, r.y + 3, r.w - 6, r.h - 6, 4, TFT_BLACK);
+            } else gfx.fillRoundRect(r.x - 10, r.y + 3, 6, r.h - 6, 3, TFT_BLACK);
+        }
+    }
+}
+
+// Drawing to the SSD1677 expands its dirty rectangle even for unchanged
+// pixels. Compose off-screen and push only the changed bounds.
+void ViewSettings::refreshConnectivity(bool partial) {
+    auto& gfx = M5.Display;
+    const int w = viewWidth(), top = viewTop(), h = viewBottom();
+    const bool flush = partial;
+    if (_devices.width() != w || _devices.height() != h) {
+        _devices.deleteSprite();
+        _devices.setPsram(true);
+        _devices.setColorDepth(lgfx::grayscale_8bit);
+        _devices.createSprite(w, h);
+        _devices.setTextWrap(false);
+        partial = false;
+    }
+    auto pixels = static_cast<uint8_t*>(_devices.getBuffer());
+    auto before = partial && pixels ? static_cast<uint8_t*>(ps_malloc(w * h)) : nullptr;
+    if (before) memcpy(before, pixels, w * h);
+    lgfx::LGFXBase& canvas = pixels ? static_cast<lgfx::LGFXBase&>(_devices) : gfx;
+    canvas.fillRect(0, top, w, h - top, TFT_WHITE);
+    if (_page == Page::Wifi) drawWifi(canvas);
+    else drawBluetooth(canvas);
+    drawFocus(canvas);
+    int x0 = 0, y0 = top, x1 = w - 1, y1 = h - 1;
+    if (before) {
+        x0 = w; y0 = h; x1 = y1 = -1;
+        for (int y = top; y < h; ++y) {
+            const auto old = before + w * y, line = pixels + w * y;
+            if (!memcmp(old, line, w)) continue;
+            int left = 0, right = w - 1;
+            while (old[left] == line[left]) ++left;
+            while (old[right] == line[right]) --right;
+            x0 = std::min(x0, left);
+            x1 = std::max(x1, right);
+            y0 = std::min(y0, y);
+            y1 = y;
+        }
+        free(before);
+        if (x1 < x0) return;
+    }
+    const int width = x1 - x0 + 1, height = y1 - y0 + 1;
+    if (pixels) {
+        gfx.setClipRect(x0, y0, width, height);
+        _devices.pushSprite(&gfx, 0, 0);
+        gfx.clearClipRect();
+    }
+    if (flush) EPDDriver::getInstance().flushRect(x0, y0, width, height, false);
+}
+
 void ViewSettings::update() {
     const auto& connectivity = ConnectivityService::getInstance();
     if ((_page == Page::Wifi || _page == Page::Bluetooth) &&
         _connectivityRevision != connectivity.revision() && !UIEngine::getInstance().isKeyboardOpen()) {
-        drawPage(M5.Display);
-        flushContentGrayscale();
+        refreshConnectivity();
     }
-    if (_page == Page::Firmware && _modal == Modal::None &&
-        _otaRevision != OtaService::getInstance().status().revision) {
-        drawPage(M5.Display);
-        flushContentGrayscale();
-    }
+    if (_page == Page::Firmware && _modal == Modal::None) updateFirmware();
 
     // Debounced persistence: sliders and steppers only touch RAM until the user stops.
     if (_savePending && (int32_t)(millis() - _saveAtMs) >= 0) {
         _savePending = false;
-        MeshService::getInstance().saveConfig(false);
+        SettingsService::getInstance().saveConfig(false);
     }
 
     // Arrow auto-repeat while the finger stays on a time/date arrow.
@@ -294,11 +407,11 @@ void ViewSettings::update() {
             if (stepArrow(_arrowHeld)) {
                 if (_modal == Modal::Time) {
                     drawTimeModal(M5.Display, true);
-                    EPDDriver::getInstance().flushRect(TimePicker::DIGITS_X, TimePicker::DIGITS_Y,
+                    EPDDriver::getInstance().flushRect(TimePicker::DIGITS_X(), TimePicker::DIGITS_Y(),
                                                        TimePicker::DIGITS_W, TimePicker::DIGITS_H);
                 } else if (_modal == Modal::Date) {
                     drawDateModal(M5.Display, true);
-                    EPDDriver::getInstance().flushRect(DatePicker::DIGITS_X, DatePicker::DIGITS_Y,
+                    EPDDriver::getInstance().flushRect(DatePicker::DIGITS_X(), DatePicker::DIGITS_Y(),
                                                        DatePicker::DIGITS_W, DatePicker::DIGITS_H);
                 }
                 noteInteraction();
@@ -311,13 +424,15 @@ void ViewSettings::update() {
     // content in the 4-level waveform (no flash, unlike a full clear). Skipped while the keyboard is
     // up: the overlay is drawn over the content and the pass would touch it for nothing.
     if (_partialCount >= 30 && _modal == Modal::None && !UIEngine::getInstance().isKeyboardOpen() &&
+        !(_page == Page::Firmware && _otaStatus.state == OtaService::State::Installing) &&
         (millis() - _lastInteractionMs) > 1500) {
         _partialCount = 0;
-        EPDDriver::getInstance().flushRectGrayscale(0, viewTop(), 480, viewHeight());
+        EPDDriver::getInstance().flushRectGrayscale(0, viewTop(), viewWidth(), viewHeight());
     }
 }
 
 bool ViewSettings::scrollPage(int8_t direction) {
+#if MONOMESH_HAS_LORA
     if (_modal == Modal::Select && _selTarget == SelectTarget::Region) {
         const int pages = (RADIO_BAND_COUNT + 3) / 4;
         const int next = _regionPage + (direction > 0 ? 1 : -1);
@@ -329,9 +444,10 @@ bool ViewSettings::scrollPage(int8_t direction) {
         }
         return true;
     }
+#endif
     if (_modal != Modal::None || _dragRow >= 0 || _page == Page::Firmware) return false;
     if (direction == 0) return false;
-    if (moveWifiPage(direction) || moveSystemPage(direction)) return true;
+    if (moveDevicePage(direction) || moveSystemPage(direction)) return true;
     const int last = (int)Page::Count - 1;
     int p = (int)_page;
     if (direction > 0) {
@@ -366,8 +482,13 @@ bool ViewSettings::moveSystemPage(int direction) {
 }
 
 void ViewSettings::gotoPage(Page page, int systemPage) {
+    _keyRow = -1;
+    if (page != Page::Wifi && page != Page::Bluetooth) _devices.deleteSprite();
     _page = page;
-    if (page == Page::Wifi) _wifiPage = 0;
+#if MONOMESH_HAS_LORA
+    _clearChatResult = nullptr;
+#endif
+    if (page == Page::Wifi || page == Page::Bluetooth) _devicePage = 0;
     _modal = Modal::None;
     _dragRow = -1;
     _arrowHeld = 0;
@@ -376,10 +497,7 @@ void ViewSettings::gotoPage(Page page, int systemPage) {
         _sliderBrightness = clampedFrontlight();
         _sliderVolume = BSP::getInstance().getBuzzerVolume();
     }
-    drawPage(M5.Display);
-    // Same refresh the whole UI uses when leaving standby: one full-panel pass in the 4-level
-    // waveform (epd_text), no quality flash. The canvas was just repainted from scratch above, so
-    // this is what actually puts the new page on the glass.
+    // The engine paints the new page, including its initial keyboard focus.
     UIEngine::getInstance().requestFullRefresh();
     noteInteraction();
 }
@@ -387,11 +505,11 @@ void ViewSettings::gotoPage(Page page, int systemPage) {
 // Repaint the content area with the 4-level waveform: used when a modal closes (its card and black
 // buttons would ghost under a 1-bit partial) without paying a full quality pass.
 void ViewSettings::flushContentGrayscale() {
-    EPDDriver::getInstance().flushRectGrayscale(0, viewTop(), 480, viewHeight());
+    EPDDriver::getInstance().flushRectGrayscale(0, viewTop(), viewWidth(), viewHeight());
 }
 
 void ViewSettings::flushRow(const RowRect& r) {
-    EPDDriver::getInstance().flushRect(CONTENT_X, r.y, CONTENT_W, r.h);
+    EPDDriver::getInstance().flushRect(r.x, r.y, r.w, r.h);
 }
 
 void ViewSettings::redrawRow(int rowIndex) {
@@ -399,20 +517,7 @@ void ViewSettings::redrawRow(int rowIndex) {
     drawPage(M5.Display, rowIndex);
     // Look up the row rect (tables are static, so this is a cheap linear walk).
     RowRect rows[SYSTEM_N > MAX_ROWS ? SYSTEM_N : MAX_ROWS];
-    int n = 0;
-    switch (_page) {
-        case Page::System:
-            layoutPagedRows(SYSTEM_ROWS, systemRowCount(), _systemPage, rows);
-            n = systemRowCount();
-            break;
-        case Page::Radio: n = layoutRows(RADIO_ROWS, RADIO_N, rows); break;
-        case Page::Channels: n = layoutRows(CHANNEL_ROWS, CHANNEL_N, rows); break;
-        case Page::Node: n = layoutRows(NODE_ROWS, NODE_N, rows); break;
-        case Page::Mesh: n = layoutRows(MESH_ROWS, MESH_N, rows); break;
-        case Page::DateTime: n = layoutRows(DATETIME_ROWS, DATETIME_N, rows); break;
-        case Page::Storage: n = layoutRows(STORAGE_ROWS, STORAGE_N, rows); break;
-        default: return;
-    }
+    int n = pageRows(rows);
     if (rowIndex < n && rows[rowIndex].h > 0) flushRow(rows[rowIndex]);
     noteInteraction();
 }
@@ -428,23 +533,26 @@ void ViewSettings::drawPage(M5GFX& gfx, int onlyRow) {
         // Clear header + content before painting a whole page. Without this the previous page's rows
         // stayed in the framebuffer wherever the new page has no card (the gaps between rows, below
         // the last one...), and the two screens showed through each other as two overlapping layers.
-        gfx.fillRect(0, viewTop(), 480, viewHeight(), TFT_WHITE);
+        gfx.fillRect(0, viewTop(), viewWidth(), viewHeight(), TFT_WHITE);
     }
     switch (_page) {
         case Page::Root: drawRoot(gfx, onlyRow); break;
         case Page::System: drawSystem(gfx, onlyRow); break;
+#if MONOMESH_HAS_LORA
         case Page::Radio: drawRadio(gfx, onlyRow); break;
         case Page::Channels: drawChannels(gfx, onlyRow); break;
         case Page::Node: drawNode(gfx, onlyRow); break;
         case Page::Mesh: drawMesh(gfx, onlyRow); break;
+#endif
         case Page::DateTime: drawDateTime(gfx, onlyRow); break;
         case Page::Storage: drawStorage(gfx, onlyRow); break;
-        case Page::Wifi: drawWifi(gfx); break;
-        case Page::Bluetooth: drawBluetooth(gfx); break;
+        case Page::Wifi:
+        case Page::Bluetooth: refreshConnectivity(false); break;
         case Page::Firmware: drawFirmware(gfx); break;
         default: break;
     }
-    if (onlyRow < 0 && MeshService::getInstance().settingsSaveFailed()) {
+    if (_page != Page::Wifi && _page != Page::Bluetooth) drawFocus(gfx);
+    if (onlyRow < 0 && SettingsService::getInstance().settingsSaveFailed()) {
         gfx.setTextSize(1);
         gfx.setTextColor(TFT_BLACK, TFT_WHITE);
         gfx.setTextDatum(textdatum_t::middle_right);
@@ -455,20 +563,25 @@ void ViewSettings::drawPage(M5GFX& gfx, int onlyRow) {
 void ViewSettings::drawRoot(M5GFX& gfx, int onlyRow) {
     if (onlyRow < 0) header(gfx, "SETTINGS");
 
+#if MONOMESH_HAS_LORA
     const RootIcon icons[] = {RootIcon::System, RootIcon::Radio, RootIcon::Channels, RootIcon::Node,
                                RootIcon::Mesh, RootIcon::Clock, RootIcon::Storage};
+#else
+    const RootIcon icons[] = {RootIcon::System, RootIcon::Clock, RootIcon::Storage};
+#endif
 
     for (int i = 0; i < ROOT_COUNT; ++i) {
         if (onlyRow >= 0 && onlyRow != i) continue;
-        const int y = viewBodyTop() + i * (ROOT_ROW_H + ROOT_GAP);
-        card(gfx, CONTENT_X, y, CONTENT_W, ROOT_ROW_H);
-        const int cy = y + ROOT_ROW_H / 2;
+        const RowRect r = rootRow(i);
+        const int y = r.y;
+        card(gfx, r.x, y, r.w, r.h);
+        const int cy = y + r.h / 2;
         if (i == int(Page::Wifi) - 1) {
-            drawWifiIcon(gfx, CONTENT_X + 38, cy, TFT_BLACK);
+            drawWifiIcon(gfx, r.x + 38, cy, TFT_BLACK);
         } else if (i == int(Page::Bluetooth) - 1) {
-            drawBluetoothIcon(gfx, CONTENT_X + 38, cy, TFT_BLACK);
+            drawBluetoothIcon(gfx, r.x + 38, cy, TFT_BLACK);
         } else {
-            rootIcon(gfx, icons[i], CONTENT_X + 38, cy, TFT_BLACK, TFT_WHITE);
+            rootIcon(gfx, icons[i], r.x + 38, cy, TFT_BLACK, TFT_WHITE);
         }
 
         // No subtitle any more: the category label alone, uppercase and a touch larger, centred in
@@ -476,8 +589,8 @@ void ViewSettings::drawRoot(M5GFX& gfx, int onlyRow) {
         gfx.setTextColor(TFT_BLACK, TFT_WHITE);
         gfx.setTextDatum(textdatum_t::middle_left);
         gfx.setTextSize(2.5f);
-        gfx.drawString(ROOT_LABELS[i], CONTENT_X + 78, y + ROOT_ROW_H / 2);
-        chevron(gfx, CONTENT_X + CONTENT_W - 22, y + ROOT_ROW_H / 2);
+        gfx.drawString(ROOT_LABELS[i], r.x + 78, y + r.h / 2);
+        chevron(gfx, r.x + r.w - 22, y + r.h / 2);
     }
 }
 
@@ -512,13 +625,103 @@ static int wifiFirstNetworkY(const ConnectivityService& connectivity) {
     return wifiPanelY() + WIFI_PANEL_HEADER_H + (wifiPanelMessage(connectivity)[0] ? WIFI_MESSAGE_H : 0);
 }
 
+int ViewSettings::pageRows(RowRect* rows) const {
+    int n = 0;
+    switch (_page) {
+        case Page::System:
+            layoutPagedRows(SYSTEM_ROWS, systemRowCount(), _systemPage, rows);
+            n = systemRowCount();
+            break;
+#if MONOMESH_HAS_LORA
+        case Page::Radio: n = layoutRows(RADIO_ROWS, RADIO_N, rows); break;
+        case Page::Channels: n = layoutRows(CHANNEL_ROWS, CHANNEL_N, rows); break;
+        case Page::Node: n = layoutRows(NODE_ROWS, NODE_N, rows); break;
+        case Page::Mesh: n = layoutRows(MESH_ROWS, MESH_N, rows); break;
+#endif
+        case Page::DateTime: n = layoutRows(DATETIME_ROWS, DATETIME_N, rows); break;
+        case Page::Storage: n = layoutRows(STORAGE_ROWS, STORAGE_N, rows); break;
+        default: break;
+    }
+    return n;
+}
+
+int ViewSettings::keyboardRows(RowRect* rows) const {
+    if (_page == Page::Root) {
+        for (int i = 0; i < ROOT_COUNT; ++i) {
+            rows[i] = rootRow(i);
+        }
+        return ROOT_COUNT;
+    }
+    if (_page == Page::Wifi || _page == Page::Bluetooth) {
+        auto& service = ConnectivityService::getInstance();
+        bool wifi = _page == Page::Wifi;
+        rows[0] = standardRow(0);
+        rows[1] = standardRow(1);
+        if (!(wifi ? service.wifiEnabled() : service.bluetoothEnabled())) return wifi ? 2 : 1;
+        for (int i = 2; i < 5; ++i) {
+            rows[i].y = wifiActionY();
+            rows[i].x = i == 2 ? CONTENT_X : i == 3 ? WIFI_WPS_X() : WIFI_SAVED_X();
+            rows[i].w = i == 4 ? WIFI_SAVED_W() : WIFI_ACTION_W();
+        }
+        int count = wifi ? int(service.networks().size()) : Bluetooth::panel().count;
+        int y = wifi ? wifiFirstNetworkY(service) : wifiPanelY() + WIFI_PANEL_HEADER_H + WIFI_MESSAGE_H;
+        int size = int(wifiNetworksPerPage());
+        int visible = std::max(0, std::min(size, count - int(_devicePage) * size));
+        for (int i = 0; i < visible; ++i) {
+            rows[5 + i].y = y + i * WIFI_NETWORK_H;
+            rows[5 + i].h = WIFI_NETWORK_H;
+        }
+        return 5 + visible;
+    }
+    int n = pageRows(rows), visible = 0;
+    for (int i = 0; i < n; ++i) if (rows[i].h) rows[visible++] = rows[i];
+    return visible;
+}
+
 static bool wifiCanCancel(const ConnectivityService& connectivity) {
     using State = ConnectivityService::WifiState;
     const auto state = connectivity.wifiState();
     return state == State::Connecting || state == State::Wps;
 }
 
-void ViewSettings::drawWifi(M5GFX& gfx) {
+static void radioButton(lgfx::LGFXBase& gfx, int x, int w, const char* label, bool enabled) {
+    const int actionY = wifiActionY();
+
+    card(gfx, x, actionY, w, ROW_H);
+    gfx.setTextColor(enabled ? TFT_BLACK : TFT_DARKGRAY, TFT_WHITE);
+    gfx.setTextSize(2);
+    gfx.setTextDatum(textdatum_t::middle_center);
+    gfx.drawString(label, x + w / 2, actionY + ROW_H / 2);
+}
+
+static void devicePanel(lgfx::LGFXBase& gfx, const char* label, size_t index, size_t pages, int bottom) {
+    const int panelY = wifiPanelY();
+    const int headerCenter = panelY + WIFI_PANEL_HEADER_H / 2;
+    headerBackground(gfx, panelY, WIFI_PANEL_HEADER_H, CONTENT_X, (viewWidth() - 2 * CONTENT_X));
+    gfx.drawRect(CONTENT_X, panelY, (viewWidth() - 2 * CONTENT_X), bottom - panelY, TFT_BLACK);
+    gfx.drawFastHLine(CONTENT_X, panelY + WIFI_PANEL_HEADER_H - 1, (viewWidth() - 2 * CONTENT_X), TFT_BLACK);
+    gfx.setTextColor(TFT_BLACK);
+    gfx.setTextSize(2);
+    gfx.setTextDatum(textdatum_t::middle_left);
+    if (pages <= 1) {
+        gfx.drawString(label, CONTENT_X + 16, headerCenter);
+    } else {
+        char title[32];
+        snprintf(title, sizeof(title), "%s %u/%u", label, unsigned(index + 1), unsigned(pages));
+        gfx.drawString(title, CONTENT_X + 16, headerCenter);
+        gfx.setTextDatum(textdatum_t::middle_center);
+        for (int x : {WIFI_PREV_X(), WIFI_NEXT_X()}) {
+            const bool previous = x == WIFI_PREV_X();
+            const bool available = previous ? index > 0 : index + 1 < pages;
+            card(gfx, x, panelY + 4, WIFI_PAGE_BUTTON_W, WIFI_PANEL_HEADER_H - 8);
+            gfx.setTextColor(available ? TFT_BLACK : TFT_DARKGRAY, TFT_WHITE);
+            gfx.drawString(previous ? "<" : ">", x + WIFI_PAGE_BUTTON_W / 2, headerCenter);
+        }
+    }
+
+}
+
+void ViewSettings::drawWifi(lgfx::LGFXBase& gfx) {
     const auto& connectivity = ConnectivityService::getInstance();
     _connectivityRevision = connectivity.revision();
     header(gfx, "WI-FI");
@@ -536,55 +739,25 @@ void ViewSettings::drawWifi(M5GFX& gfx) {
         return;
     }
 
-    const int actionY = wifiActionY();
-    auto drawButton = [&](int x, int w, const char* label, bool enabled) {
-        card(gfx, x, actionY, w, ROW_H);
-        gfx.setTextColor(enabled ? TFT_BLACK : TFT_DARKGRAY, TFT_WHITE);
-        gfx.setTextSize(2);
-        gfx.setTextDatum(textdatum_t::middle_center);
-        gfx.drawString(label, x + w / 2, actionY + ROW_H / 2);
-    };
     const bool ready = !connectivity.busy();
     const bool connected = connectivity.wifiConnected();
     const bool canCancel = wifiCanCancel(connectivity);
-    drawButton(CONTENT_X, WIFI_ACTION_W, "SCAN", ready);
-    drawButton(WIFI_WPS_X, WIFI_ACTION_W, "WPS", ready);
-    drawButton(WIFI_SAVED_X, WIFI_SAVED_W,
+    radioButton(gfx, CONTENT_X, WIFI_ACTION_W(), "SCAN", ready);
+    radioButton(gfx, WIFI_WPS_X(), WIFI_ACTION_W(), "WPS", ready);
+    radioButton(gfx, WIFI_SAVED_X(), WIFI_SAVED_W(),
                canCancel ? "CANCEL" : connected ? "DISCONNECT" : "SAVED NETWORK",
                canCancel || (ready && (connected || connectivity.hasSavedNetwork())));
 
     const auto& networks = connectivity.networks();
     const size_t pageSize = wifiNetworksPerPage();
     const size_t pages = (networks.size() + pageSize - 1) / pageSize;
-    if (_wifiPage >= pages) _wifiPage = 0;
-    const size_t first = _wifiPage * pageSize;
+    if (_devicePage >= pages) _devicePage = 0;
+    const size_t first = _devicePage * pageSize;
     const size_t count = std::min(pageSize, networks.size() - first);
     const int firstY = wifiFirstNetworkY(connectivity);
-    const int right = CONTENT_X + CONTENT_W - 1;
+    const int right = CONTENT_X + (viewWidth() - 2 * CONTENT_X) - 1;
     const int bottom = firstY + count * WIFI_NETWORK_H;
-    const int panelY = wifiPanelY();
-    const int headerCenter = panelY + WIFI_PANEL_HEADER_H / 2;
-    headerBackground(gfx, panelY, WIFI_PANEL_HEADER_H, CONTENT_X, CONTENT_W);
-    gfx.drawRect(CONTENT_X, panelY, CONTENT_W, bottom - panelY, TFT_BLACK);
-    gfx.drawFastHLine(CONTENT_X, panelY + WIFI_PANEL_HEADER_H - 1, CONTENT_W, TFT_BLACK);
-    gfx.setTextColor(TFT_BLACK);
-    gfx.setTextSize(2);
-    gfx.setTextDatum(textdatum_t::middle_left);
-    char title[24];
-    snprintf(title, sizeof(title), "NETWORKS %u/%u", pages ? (unsigned)(_wifiPage + 1) : 0,
-             (unsigned)pages);
-    gfx.drawString(title, CONTENT_X + 16, headerCenter);
-    if (pages > 1) {
-        gfx.setTextDatum(textdatum_t::middle_center);
-        for (int x : {WIFI_PREV_X, WIFI_NEXT_X}) {
-            const bool previous = x == WIFI_PREV_X;
-            const bool available = previous ? _wifiPage > 0 : _wifiPage + 1 < pages;
-            card(gfx, x, panelY + 4, WIFI_PAGE_BUTTON_W, WIFI_PANEL_HEADER_H - 8);
-            gfx.setTextColor(available ? TFT_BLACK : TFT_DARKGRAY, TFT_WHITE);
-            gfx.drawString(previous ? "<" : ">", x + WIFI_PAGE_BUTTON_W / 2, headerCenter);
-        }
-    }
-
+    devicePanel(gfx, "NETWORKS", _devicePage, pages, bottom);
     if (message[0]) {
         char connection[58];
         if (connectivity.wifiState() == ConnectivityService::WifiState::Connected) {
@@ -596,7 +769,7 @@ void ViewSettings::drawWifi(M5GFX& gfx) {
         gfx.setTextColor(TFT_BLACK);
         gfx.setTextDatum(textdatum_t::middle_left);
         gfx.setTextSize(2);
-        if (gfx.textWidth(message) > CONTENT_W - 32) gfx.setTextSize(1.5f);
+        if (gfx.textWidth(message) > (viewWidth() - 2 * CONTENT_X) - 32) gfx.setTextSize(1.5f);
         gfx.drawString(message, CONTENT_X + 16, firstY - WIFI_MESSAGE_H / 2);
     }
 
@@ -611,7 +784,7 @@ void ViewSettings::drawWifi(M5GFX& gfx) {
         snprintf(detail, sizeof(detail), "%s %ld dBm",
                  network.secured ? "PSK" : "Open", (long)network.rssi);
 
-        if (i > 0 || message[0]) gfx.drawFastHLine(CONTENT_X + 1, rowY, CONTENT_W - 2, TFT_BLACK);
+        if (i > 0 || message[0]) gfx.drawFastHLine(CONTENT_X + 1, rowY, (viewWidth() - 2 * CONTENT_X) - 2, TFT_BLACK);
         gfx.setTextSize(2);
         gfx.setTextColor(TFT_BLACK, TFT_WHITE);
         gfx.setTextDatum(textdatum_t::middle_left);
@@ -624,28 +797,93 @@ void ViewSettings::drawWifi(M5GFX& gfx) {
     }
 }
 
-void ViewSettings::drawBluetooth(M5GFX& gfx) {
+void ViewSettings::drawBluetooth(lgfx::LGFXBase& gfx) {
     const auto& connectivity = ConnectivityService::getInstance();
     _connectivityRevision = connectivity.revision();
     header(gfx, "BLUETOOTH");
     toggleRow(gfx, standardRow(0), "Bluetooth LE", connectivity.bluetoothEnabled());
     if (connectivity.bluetoothFailed()) {
         infoRow(gfx, standardRow(1), "Status", "Bluetooth error");
+        return;
+    }
+    if (!connectivity.bluetoothEnabled()) return;
+    const auto panel = Bluetooth::panel();
+    toggleRow(gfx, standardRow(1), "Auto-reconnect", panel.automatic);
+    if (panel.comparing) {
+        char code[32];
+        snprintf(code, sizeof(code), "Compare code   %06lu", (unsigned long)panel.number);
+        infoRow(gfx, standardRow(0), "BLE", code);
+        radioButton(gfx, CONTENT_X, WIFI_ACTION_W(), "REJECT", true);
+        radioButton(gfx, WIFI_SAVED_X(), WIFI_SAVED_W(), "MATCH", true);
+        return;
+    }
+    const bool ready = !panel.busy && !panel.connected;
+    radioButton(gfx, CONTENT_X, WIFI_ACTION_W(), "SCAN", ready);
+    radioButton(gfx, WIFI_WPS_X(), WIFI_ACTION_W(), "FORGET", panel.saved && !panel.busy);
+    radioButton(gfx, WIFI_SAVED_X(), WIFI_SAVED_W(),
+                panel.connected ? "DISCONNECT" : panel.busy ? "CANCEL" : panel.repair ? "PAIR AGAIN" : "RECONNECT",
+                panel.busy || panel.saved);
+
+    const size_t pageSize = wifiNetworksPerPage();
+    const size_t pages = (panel.count + pageSize - 1) / pageSize;
+    if (_devicePage >= pages) _devicePage = 0;
+    const size_t first = _devicePage * pageSize;
+    const size_t count = std::min(pageSize, panel.count - first);
+    const int firstY = wifiPanelY() + WIFI_PANEL_HEADER_H + WIFI_MESSAGE_H;
+    const int right = CONTENT_X + (viewWidth() - 2 * CONTENT_X) - 1;
+    devicePanel(gfx, "DEVICES", _devicePage, pages, firstY + count * WIFI_NETWORK_H);
+    char message[80];
+    snprintf(message, sizeof(message), "%s %s", panel.status,
+             (panel.connected || (panel.busy && !panel.scanning)) ? panel.peer : "");
+    gfx.setTextColor(TFT_BLACK);
+    gfx.setTextSize(2);
+    gfx.setTextDatum(textdatum_t::middle_left);
+    if (gfx.textWidth(message) > (viewWidth() - 2 * CONTENT_X) - 32) gfx.setTextSize(1.5f);
+    gfx.drawString(message, CONTENT_X + 16, firstY - WIFI_MESSAGE_H / 2);
+    for (size_t i = 0; i < count; ++i) {
+        const auto& row = panel.rows[first + i];
+        const int y = firstY + i * WIFI_NETWORK_H;
+        const int cy = y + WIFI_NETWORK_H / 2;
+        gfx.drawFastHLine(CONTENT_X + 1, y, (viewWidth() - 2 * CONTENT_X) - 2, TFT_BLACK);
+        int x = CONTENT_X + 16;
+        if (row.keyboard) {
+            gfx.drawRoundRect(x, cy - 11, 34, 22, 3, TFT_BLACK);
+            for (int j = 0; j < 5; ++j)
+                for (int k = 0; k < 2; ++k)
+                    gfx.fillRect(x + 4 + j * 6, cy - 7 + k * 5, 3, 3, TFT_BLACK);
+            gfx.fillRect(x + 8, cy + 4, 18, 3, TFT_BLACK);
+            x += 44;
+        }
+        char address[18], signal[20];
+        row.addressText(address);
+        snprintf(signal, sizeof(signal), "%d dBm", row.rssi);
+        const char* name = row.name[0] ? row.name : address;
+        const char* detail = row.connected ? "Connected" : row.saved ? "Saved" :
+                             row.connectable ? signal : "Beacon";
+        gfx.setTextColor(row.connectable ? TFT_BLACK : TFT_DARKGRAY, TFT_WHITE);
+        gfx.setTextSize(2);
+        gfx.setTextDatum(textdatum_t::middle_right);
+        gfx.drawString(detail, right - 39, cy);
+        const int available = right - 50 - x - gfx.textWidth(detail);
+        gfx.setTextDatum(textdatum_t::middle_left);
+        if (gfx.textWidth(name) > available) gfx.setTextSize(1.5f);
+        if (gfx.textWidth(name) > available) gfx.setTextSize(1);
+        gfx.drawString(name, x, cy);
+        if (ready && row.connectable) chevron(gfx, right - 21, cy);
     }
 }
 
 void ViewSettings::drawSystem(M5GFX& gfx, int onlyRow) {
-    MeshService& ms = MeshService::getInstance();
+    SettingsService& ms = SettingsService::getInstance();
     RowRect r[SYSTEM_N];
     const int pages = layoutPagedRows(SYSTEM_ROWS, systemRowCount(), _systemPage, r);
+    if (_systemPage >= pages) {
+        _systemPage = pages - 1;
+        layoutPagedRows(SYSTEM_ROWS, systemRowCount(), _systemPage, r);
+    }
     if (onlyRow < 0) {
         header(gfx, "SYSTEM");
-        if (pages > 1) {
-            char text[24];
-            snprintf(text, sizeof(text), "[%d/%d]", _systemPage + 1, pages);
-            gfx.setTextDatum(textdatum_t::middle_right);
-            gfx.drawString(text, CONTENT_X + CONTENT_W, viewTop() + VIEW_HEADER_HEIGHT / 2);
-        }
+        drawPageNumber(gfx, _systemPage + 1, pages);
     }
     // While not dragging, follow the live values: the quick menu can change brightness/volume with
     // this page on screen.
@@ -663,7 +901,11 @@ void ViewSettings::drawSystem(M5GFX& gfx, int onlyRow) {
         sliderRow(gfx, r[1], SYSTEM_ROWS[1].label, volumeLabel(_sliderVolume), _sliderVolume, 3, true);
     }
     if (r[2].h > 0 && (onlyRow < 0 || onlyRow == 2)) {
+#if MONOMESH_HAS_LORA
         toggleRow(gfx, r[2], SYSTEM_ROWS[2].label, BSP::getInstance().getLedNotifications());
+#else
+        actionRow(gfx, r[2], SYSTEM_ROWS[2].label);
+#endif
     }
     if (r[3].h > 0 && (onlyRow < 0 || onlyRow == 3)) {
         toggleRow(gfx, r[3], SYSTEM_ROWS[3].label, ms.getMapDarkTheme());
@@ -681,16 +923,27 @@ void ViewSettings::drawSystem(M5GFX& gfx, int onlyRow) {
         toggleRow(gfx, r[7], SYSTEM_ROWS[7].label, ms.showStatusBar());
     }
     if (r[8].h && (onlyRow < 0 || onlyRow == 8)) {
-        toggleRow(gfx, r[8], SYSTEM_ROWS[8].label, ms.showNavBar());
+        toggleRow(gfx, r[8], SYSTEM_ROWS[8].label, ms.autoRotate());
     }
-    if (!ms.showNavBar() && r[9].h > 0 && (onlyRow < 0 || onlyRow == 9)) {
-        toggleRow(gfx, r[9], SYSTEM_ROWS[9].label, ms.showDrawerHandle());
+    if (r[9].h > 0 && (onlyRow < 0 || onlyRow == 9))
+        toggleRow(gfx, r[9], SYSTEM_ROWS[9].label, ms.showNavBar());
+    if (r[10].h > 0 && (onlyRow < 0 || onlyRow == 10)) {
+        auto child = r[10];
+        const int cy = child.y + child.h / 2;
+        gfx.drawFastVLine(child.x + 12, child.y - GAP, GAP + child.h / 2, TFT_BLACK);
+        gfx.drawFastHLine(child.x + 12, cy, 15, TFT_BLACK);
+        gfx.fillCircle(child.x + 26, cy, 2, TFT_BLACK);
+        child.x += 36;
+        child.w -= 36;
+        toggleRow(gfx, child, ms.showNavBar() ? SYSTEM_ROWS[10].label : "App drawer handle",
+                  ms.showNavBar() ? ms.hideNavOnKey() : ms.showDrawerHandle());
     }
 }
 
+#if MONOMESH_HAS_LORA
 void ViewSettings::drawRadio(M5GFX& gfx, int onlyRow) {
     MeshService& ms = MeshService::getInstance();
-    if (onlyRow < 0) header(gfx, "RADIO");
+    if (onlyRow < 0) header(gfx, ms.radioStartFailed() ? "RADIO - SX1262 ERROR" : "RADIO");
     RowRect r[RADIO_N];
     layoutRows(RADIO_ROWS, RADIO_N, r);
 
@@ -873,8 +1126,9 @@ void ViewSettings::drawMesh(M5GFX& gfx, int onlyRow) {
     if (onlyRow < 0 || onlyRow == 6) actionRow(gfx, r[6], MESH_ROWS[6].label);
 }
 
+#endif
 void ViewSettings::drawDateTime(M5GFX& gfx, int onlyRow) {
-    MeshService& ms = MeshService::getInstance();
+    SettingsService& ms = SettingsService::getInstance();
     if (onlyRow < 0) header(gfx, "DATE & TIME");
     RowRect r[DATETIME_N];
     layoutRows(DATETIME_ROWS, DATETIME_N, r);
@@ -906,7 +1160,9 @@ void ViewSettings::drawDateTime(M5GFX& gfx, int onlyRow) {
 }
 
 void ViewSettings::drawStorage(M5GFX& gfx, int onlyRow) {
+#if MONOMESH_HAS_LORA
     MeshService& ms = MeshService::getInstance();
+#endif
     if (onlyRow < 0) header(gfx, "STORAGE & INFO");
     RowRect r[STORAGE_N];
     layoutRows(STORAGE_ROWS, STORAGE_N, r);
@@ -928,22 +1184,26 @@ void ViewSettings::drawStorage(M5GFX& gfx, int onlyRow) {
         sdCardRow(gfx, r[0], v, frac, mounted);
     }
     if (onlyRow < 0 || onlyRow == 1) actionRow(gfx, r[1], STORAGE_ROWS[1].label);
-    if (onlyRow < 0 || onlyRow == 2) actionRow(gfx, r[2], STORAGE_ROWS[2].label);
+#if MONOMESH_HAS_LORA
+    if (onlyRow < 0 || onlyRow == 2)
+        actionRow(gfx, r[2], _clearChatResult ? _clearChatResult : STORAGE_ROWS[2].label);
     if (onlyRow < 0 || onlyRow == 3) actionRow(gfx, r[3], STORAGE_ROWS[3].label);
-    if (onlyRow < 0 || onlyRow == 4) actionRow(gfx, r[4], STORAGE_ROWS[4].label);
-    if (onlyRow < 0 || onlyRow == 5) {
+#endif
+    if (onlyRow < 0 || onlyRow == REFRESH_ROW) actionRow(gfx, r[REFRESH_ROW], STORAGE_ROWS[REFRESH_ROW].label);
+    if (onlyRow < 0 || onlyRow == UPDATE_ROW) {
         char v[48];
         const uint32_t up = millis() / 1000;
         snprintf(v, sizeof(v), "v%s  |  up %luh %02lum", MONOMESH_VERSION, (unsigned long)(up / 3600),
                  (unsigned long)((up % 3600) / 60));
-        valueRow(gfx, r[5], STORAGE_ROWS[5].label, v);
+        valueRow(gfx, r[UPDATE_ROW], STORAGE_ROWS[UPDATE_ROW].label, v);
     }
-    if (onlyRow < 0 || onlyRow == 6) {
+    if (onlyRow < 0 || onlyRow == MEMORY_ROW) {
         char v[48];
         snprintf(v, sizeof(v), "heap %u KB  |  PSRAM %u KB",
                  (unsigned)(ESP.getFreeHeap() / 1024), (unsigned)(ESP.getFreePsram() / 1024));
-        infoRow(gfx, r[6], STORAGE_ROWS[6].label, v);
+        infoRow(gfx, r[MEMORY_ROW], STORAGE_ROWS[MEMORY_ROW].label, v);
     }
+#if MONOMESH_HAS_LORA
     if (onlyRow < 0 || onlyRow == 7) {
         char v[64];
         snprintf(v, sizeof(v), "RX %u  OK %u  KO %u  TX %u", (unsigned)ms.getRxTotal(),
@@ -973,44 +1233,150 @@ void ViewSettings::drawStorage(M5GFX& gfx, int onlyRow) {
                  ms.isTxChannelAdapted() ? "(adapted)" : "(local)");
         infoRow(gfx, r[9], STORAGE_ROWS[9].label, v);
     }
+#endif
+}
+
+namespace {
+using OtaState = OtaService::State;
+struct FirmwareLayout {
+    static constexpr int inset = 20;
+    static constexpr int height = 206;
+    const int installedW = landscape() ? 304 : viewWidth() - 2 * CONTENT_X;
+    const int installedH = landscape() ? height : 124;
+    const int x = landscape() ? CONTENT_X + installedW + 16 : CONTENT_X;
+    const int y = viewBodyTop() + (landscape() ? 0 : installedH + 12);
+    const int w = viewWidth() - CONTENT_X - x;
+    const int actionX = x + inset;
+    const int actionY = y + height - ROW_H - inset;
+    const int actionW = w - 2 * inset;
+};
+
+bool firmwareActionVisible(OtaState state) {
+    return state == OtaState::Idle || state == OtaState::UpToDate ||
+           state == OtaState::Available || state == OtaState::Installed || state == OtaState::Error;
+}
+
+void drawFirmwareProgress(M5GFX& gfx, uint8_t progress) {
+    const FirmwareLayout r;
+    const int cy = r.actionY + ROW_H / 2;
+    const int barW = r.actionW - 88;
+    gfx.fillRect(r.actionX, r.actionY, r.actionW, ROW_H, TFT_WHITE);
+    gfx.drawRect(r.actionX, cy - 10, barW, 20, TFT_BLACK);
+    if (progress)
+        gfx.fillRect(r.actionX + 3, cy - 7, (barW - 6) * progress / 100, 14, TFT_BLACK);
+    char percent[8];
+    snprintf(percent, sizeof(percent), "%u%%", unsigned(progress));
+    gfx.setTextSize(3);
+    gfx.setTextColor(TFT_BLACK, TFT_WHITE);
+    gfx.setTextDatum(textdatum_t::middle_right);
+    gfx.drawString(percent, r.actionX + r.actionW, cy);
+}
+} // namespace
+
+void ViewSettings::drawFirmware(M5GFX& gfx) {
+    _otaStatus = OtaService::getInstance().status();
+    header(gfx, "FIRMWARE UPDATE");
+    const FirmwareLayout r;
+    const int y = viewBodyTop();
+    const int cx = CONTENT_X + r.installedW / 2;
+    const int cy = y + r.installedH / 2;
+    card(gfx, CONTENT_X, y, r.installedW, r.installedH);
+    gfx.setTextColor(TFT_BLACK, TFT_WHITE);
+    gfx.setTextDatum(textdatum_t::middle_center);
+    gfx.setTextSize(2);
+    gfx.drawString("Installed version", cx, cy - 26);
+    gfx.setTextSize(4);
+    char version[24];
+    snprintf(version, sizeof(version), "v%s", MONOMESH_VERSION);
+    if (gfx.textWidth(version) > r.installedW - 32) gfx.setTextSize(2);
+    gfx.drawString(version, cx, cy + 18);
+    drawFirmwareCard(gfx, _otaStatus);
+}
+
+void ViewSettings::drawFirmwareCard(M5GFX& gfx, const OtaService::Status& status) {
+    const FirmwareLayout r;
+    card(gfx, r.x, r.y, r.w, r.height);
+    const char* heading = "Firmware update";
+    const char* detail = status.message;
+    const char* action = "Check again";
+    char release[32];
+    switch (status.state) {
+        case OtaState::Idle:
+            heading = "Check for updates";
+            detail = "Requires a Wi-Fi connection.";
+            action = "Check now";
+            break;
+        case OtaState::Checking:
+            heading = "Checking for updates";
+            detail = "Contacting the update server...";
+            break;
+        case OtaState::Available:
+            snprintf(release, sizeof(release), "New version  v%s", status.version);
+            heading = release;
+            if (strcmp(detail, "Update available") == 0) detail = "The device will restart.";
+            action = "Install update";
+            break;
+        case OtaState::Installing:
+            heading = status.message;
+            detail = "Keep the device powered on.";
+            break;
+        case OtaState::UpToDate:
+            heading = "Up to date";
+            detail = "No newer version available.";
+            break;
+        case OtaState::Error:
+            heading = "Update failed";
+            action = "Try again";
+            break;
+        case OtaState::Installed:
+            heading = "Update installed";
+            detail = "New firmware verified.";
+            break;
+        default:
+            heading = status.message;
+            detail = "Keep the device powered on.";
+            break;
+    }
+    const bool interactive = firmwareActionVisible(status.state);
+    const int center = r.y + (interactive || status.state == OtaState::Installing ? 65 : r.height / 2);
+    gfx.setTextColor(TFT_BLACK, TFT_WHITE);
+    gfx.setTextDatum(textdatum_t::middle_left);
+    gfx.setTextSize(3);
+    if (gfx.textWidth(heading) > r.actionW) gfx.setTextSize(2);
+    gfx.drawString(heading, r.actionX, center - 18);
+    gfx.setTextSize(2);
+    gfx.drawString(detail, r.actionX, center + 22);
+    if (interactive) {
+        card(gfx, r.actionX, r.actionY, r.actionW, ROW_H, TFT_BLACK);
+        gfx.setTextColor(TFT_WHITE, TFT_BLACK);
+        gfx.setTextDatum(textdatum_t::middle_center);
+        gfx.setTextSize(2.5f);
+        gfx.drawString(action, r.actionX + r.actionW / 2, r.actionY + ROW_H / 2);
+        gfx.setTextSize(2);
+    } else if (status.state == OtaState::Installing) {
+        drawFirmwareProgress(gfx, status.progress);
+    }
+}
+
+void ViewSettings::updateFirmware() {
+    const auto status = OtaService::getInstance().status();
+    if (status.revision == _otaStatus.revision) return;
+    const FirmwareLayout r;
+    auto& epd = EPDDriver::getInstance();
+    if (status.state == OtaState::Installing && _otaStatus.state == status.state &&
+        strcmp(status.message, _otaStatus.message) == 0) {
+        if (status.progress != _otaStatus.progress) {
+            drawFirmwareProgress(M5.Display, status.progress);
+            epd.flushRect(r.actionX, r.actionY, r.actionW, ROW_H, false);
+        }
+    } else {
+        drawFirmwareCard(M5.Display, status);
+        epd.flushRect(r.x, r.y, r.w, r.height, false);
+    }
+    _otaStatus = status;
 }
 
 // ---------------------------------------------------------------- modals (draw)
-void ViewSettings::drawFirmware(M5GFX& gfx) {
-    using State = OtaService::State;
-    const auto status = OtaService::getInstance().status();
-    _otaRevision = status.revision;
-    header(gfx, "FIRMWARE UPDATE");
-    const auto drawFirmwareRow = [&](int index, const char* text, uint16_t background) {
-        const RowRect row = standardRow(index);
-        card(gfx, CONTENT_X, row.y, CONTENT_W, row.h, background);
-        gfx.setTextColor(TFT_BLACK, background);
-        gfx.setTextDatum(textdatum_t::middle_center);
-        gfx.setTextSize(2.5f);
-        if (gfx.textWidth(text) > CONTENT_W - 32) gfx.setTextSize(2);
-        gfx.drawString(text, CONTENT_X + CONTENT_W / 2, row.y + row.h / 2);
-    };
-
-    char installed[40];
-    snprintf(installed, sizeof(installed), "Installed v%s", MONOMESH_VERSION);
-    drawFirmwareRow(0, installed, TFT_LIGHTGRAY);
-    if (status.state == State::Installing) {
-        char progress[64];
-        snprintf(progress, sizeof(progress), "%s %u%%", status.message, status.progress);
-        drawFirmwareRow(1, progress, TFT_LIGHTGRAY);
-        return;
-    }
-    drawFirmwareRow(1, status.message, TFT_LIGHTGRAY);
-    if (status.state == State::Checking || status.state == State::PreparingRestart ||
-        status.state == State::Restarting) return;
-    drawFirmwareRow(2, "Check GitHub Releases", TFT_WHITE);
-    if (status.state == State::Available) {
-        char action[32];
-        snprintf(action, sizeof(action), "Install v%s", status.version);
-        drawFirmwareRow(3, action, TFT_WHITE);
-    }
-}
-
 void ViewSettings::drawModal(M5GFX& gfx) {
     switch (_modal) {
         case Modal::Select: {
@@ -1019,26 +1385,29 @@ void ViewSettings::drawModal(M5GFX& gfx) {
             const int count = _selTarget == SelectTarget::Region ? std::min(4, _selCount - start) : _selCount;
             for (int i = 0; i < count; ++i) labels[i] = _selLabels[start + i];
             selectModal(gfx, _selTitle, labels, count, _selIndex - start);
-            if (_selTarget == SelectTarget::Region) {
+            if (_selTarget == SelectTarget::Region && _selCount > 4) {
                 char pages[16];
                 snprintf(pages, sizeof(pages), "[%d/%d]", _regionPage + 1, (_selCount + 3) / 4);
                 gfx.setTextSize(1);
                 gfx.setTextColor(TFT_BLACK, TFT_LIGHTGRAY);
                 gfx.setTextDatum(textdatum_t::middle_right);
-                gfx.drawString(pages, SEL_X + SEL_W - 14, SEL_TOP + 21);
+                gfx.drawString(pages, SEL_X() + SEL_W - 14, SEL_TOP() + 21);
             }
             break;
         }
         case Modal::Time: drawTimeModal(gfx, false); break;
         case Modal::Date: drawDateModal(gfx, false); break;
         case Modal::Confirm: confirmModal(gfx, _confirmTitle, _confirmMsg); break;
+#if MONOMESH_HAS_LORA
         case Modal::FrequencySlot: drawSlotPicker(gfx, false); break;
         case Modal::SecondaryList:
         case Modal::SecondaryEdit: drawSecondaryModal(gfx); break;
+#endif
         default: break;
     }
 }
 
+#if MONOMESH_HAS_LORA
 void ViewSettings::drawSlotPicker(M5GFX& gfx, bool valueOnly) {
     const MeshService& ms = MeshService::getInstance();
     const auto region = ms.getRadioRegion();
@@ -1048,26 +1417,27 @@ void ViewSettings::drawSlotPicker(M5GFX& gfx, bool valueOnly) {
         confirmModal(gfx, "FREQUENCY SLOT", "");
         for (int i = 0; i < SLOT_STEP_COUNT; ++i) {
             const int x = slotButtonX(i);
-            card(gfx, x, SLOT_BUTTON_Y, SLOT_BUTTON_W, SLOT_BUTTON_H, TFT_LIGHTGRAY);
+            card(gfx, x, SLOT_BUTTON_Y(), SLOT_BUTTON_W, SLOT_BUTTON_H, TFT_LIGHTGRAY);
             char text[8];
             snprintf(text, sizeof(text), "%+d", SLOT_STEPS[i]);
             gfx.setTextColor(TFT_BLACK, TFT_LIGHTGRAY);
             gfx.setTextDatum(textdatum_t::middle_center);
             gfx.setTextSize(2);
-            gfx.drawString(text, x + SLOT_BUTTON_W / 2, SLOT_BUTTON_Y + SLOT_BUTTON_H / 2);
+            gfx.drawString(text, x + SLOT_BUTTON_W / 2, SLOT_BUTTON_Y() + SLOT_BUTTON_H / 2);
         }
     }
     char text[32];
     const int precision = modemParameters(preset).bandwidthKHz == 125 ? 4 : 3;
     const double frequency = frequencyForSlot(region, preset, _slotDraft);
     snprintf(text, sizeof(text), "%u / %u   %.*f MHz", (unsigned)_slotDraft, last, precision, frequency);
-    gfx.fillRect(CONFIRM_X + 12, CONFIRM_Y + 54, CONFIRM_W - 24, 50, TFT_WHITE);
+    gfx.fillRect(CONFIRM_X() + 12, CONFIRM_Y() + 54, CONFIRM_W - 24, 50, TFT_WHITE);
     gfx.setTextColor(TFT_BLACK, TFT_WHITE);
     gfx.setTextDatum(textdatum_t::middle_center);
     gfx.setTextSize(2);
-    gfx.drawString(text, CONFIRM_X + CONFIRM_W / 2, CONFIRM_Y + 80);
+    gfx.drawString(text, CONFIRM_X() + CONFIRM_W / 2, CONFIRM_Y() + 80);
 }
 
+#endif
 void ViewSettings::drawTimeModal(M5GFX& gfx, bool digitsOnly) {
     TimePicker::draw(gfx, _timeH, _timeM, digitsOnly);
 }
@@ -1078,7 +1448,10 @@ void ViewSettings::drawDateModal(M5GFX& gfx, bool digitsOnly) {
 
 // ---------------------------------------------------------------- modal logic
 void ViewSettings::openSelect(SelectTarget target) {
-    MeshService& ms = MeshService::getInstance();
+    auto& ms = SettingsService::getInstance();
+#if MONOMESH_HAS_LORA
+    auto& radio = MeshService::getInstance();
+#endif
     _selTarget = target;
     _selCount = 0;
     _selIndex = 0;
@@ -1087,7 +1460,11 @@ void ViewSettings::openSelect(SelectTarget target) {
             _selTitle = "BUZZER MODE";
             for (int i = 0; i < NUM_BUZZER_MODES; ++i) _selLabels[i] = BUZZER_LABELS[i];
             _selCount = NUM_BUZZER_MODES;
+#if MONOMESH_HAS_LORA
             _selIndex = (int)BSP::getInstance().getBuzzerMode();
+#else
+            _selIndex = BSP::getInstance().getBuzzerMode() == BSP::BuzzerMode::Disabled;
+#endif
             break;
         case SelectTarget::ClockFace:
             _selTitle = "CLOCK FACE";
@@ -1097,21 +1474,22 @@ void ViewSettings::openSelect(SelectTarget target) {
             break;
         case SelectTarget::PowerButton:
             _selTitle = "POWER BUTTON";
-            for (int i = 0; i < 4; ++i) _selLabels[i] = POWER_BTN_LABELS[i];
-            _selCount = 4;
-            _selIndex = ms.getPowerBtnAction() <= 3 ? ms.getPowerBtnAction() : 1;
+            _selCount = sizeof(POWER_BTN_LABELS) / sizeof(POWER_BTN_LABELS[0]);
+            for (int i = 0; i < _selCount; ++i) _selLabels[i] = POWER_BTN_LABELS[i];
+            _selIndex = ms.getPowerBtnAction();
             break;
+#if MONOMESH_HAS_LORA
         case SelectTarget::Region:
             _selTitle = "REGION";
             _selCount = RADIO_BAND_COUNT;
             _selIndex = -1;
             for (int i = 0; i < RADIO_BAND_COUNT; ++i) {
                 const auto& band = RADIO_BANDS[i];
-                const uint16_t slot = nearestFrequencySlot(band.region, ms.getModemPreset(), band.legacyKHz / 1000.0f);
+                const uint16_t slot = nearestFrequencySlot(band.region, radio.getModemPreset(), band.legacyKHz / 1000.0f);
                 snprintf(_regionLabels[i], sizeof(_regionLabels[i]), "%s  %.3f MHz", band.name,
-                         (double)frequencyForSlot(band.region, ms.getModemPreset(), slot));
+                         (double)frequencyForSlot(band.region, radio.getModemPreset(), slot));
                 _selLabels[i] = _regionLabels[i];
-                if (RADIO_BANDS[i].region == ms.getRadioRegion()) _selIndex = i;
+                if (RADIO_BANDS[i].region == radio.getRadioRegion()) _selIndex = i;
             }
             _regionPage = _selIndex < 0 ? 0 : _selIndex / 4;
             break;
@@ -1119,65 +1497,69 @@ void ViewSettings::openSelect(SelectTarget target) {
             _selTitle = "MODEM PRESET";
             for (int i = 0; i < NUM_PRESETS; ++i) _selLabels[i] = PRESET_LABELS[i];
             _selCount = NUM_PRESETS;
-            _selIndex = (int)ms.getModemPreset();
+            _selIndex = (int)radio.getModemPreset();
             break;
         case SelectTarget::DutyCycle:
             _selTitle = "DUTY CYCLE";
             for (int i = 0; i < NUM_DUTY; ++i) _selLabels[i] = DUTY_LABELS[i];
             _selCount = NUM_DUTY;
-            _selIndex = dutyIndexFromValue(ms.getDutyCyclePct());
+            _selIndex = dutyIndexFromValue(radio.getDutyCyclePct());
             break;
         case SelectTarget::Role:
             _selTitle = "NODE ROLE";
             for (int i = 0; i < 3; ++i) _selLabels[i] = ROLE_LABELS[i];
             _selCount = 3;
-            _selIndex = (int)ms.getNodeRole() <= 2 ? (int)ms.getNodeRole() : 0;
+            _selIndex = (int)radio.getNodeRole() <= 2 ? (int)radio.getNodeRole() : 0;
             break;
         case SelectTarget::NodeInfoInt:
             _selTitle = "NODEINFO INTERVAL";
             for (int i = 0; i < NUM_NI; ++i) _selLabels[i] = NI_LABELS[i];
             _selCount = NUM_NI;
             _selIndex = -1;
-            for (int i = 0; i < NUM_NI; ++i) if (NI_VALUES[i] == ms.getNodeInfoIntervalSec()) _selIndex = i;
+            for (int i = 0; i < NUM_NI; ++i) if (NI_VALUES[i] == radio.getNodeInfoIntervalSec()) _selIndex = i;
             break;
         case SelectTarget::TelemetryInt:
             _selTitle = "TELEMETRY INTERVAL";
             for (int i = 0; i < NUM_TEL; ++i) _selLabels[i] = TEL_LABELS[i];
             _selCount = NUM_TEL;
             _selIndex = -1;
-            for (int i = 0; i < NUM_TEL; ++i) if (TEL_VALUES[i] == ms.getTelemetryIntervalSec()) _selIndex = i;
+            for (int i = 0; i < NUM_TEL; ++i) if (TEL_VALUES[i] == radio.getTelemetryIntervalSec()) _selIndex = i;
             break;
         case SelectTarget::PositionInt:
             _selTitle = "POSITION INTERVAL";
             for (int i = 0; i < NUM_POS; ++i) _selLabels[i] = POS_LABELS[i];
             _selCount = NUM_POS;
             _selIndex = -1;
-            for (int i = 0; i < NUM_POS; ++i) if (POS_VALUES[i] == ms.getPositionIntervalSec()) _selIndex = i;
+            for (int i = 0; i < NUM_POS; ++i) if (POS_VALUES[i] == radio.getPositionIntervalSec()) _selIndex = i;
             break;
         case SelectTarget::NeighborInt:
             _selTitle = "NEIGHBOR INTERVAL";
             for (int i = 0; i < NUM_NB; ++i) _selLabels[i] = NB_LABELS[i];
             _selCount = NUM_NB;
             _selIndex = -1;
-            for (int i = 0; i < NUM_NB; ++i) if (NB_VALUES[i] == ms.getNeighborInfoIntervalSec()) _selIndex = i;
+            for (int i = 0; i < NUM_NB; ++i) if (NB_VALUES[i] == radio.getNeighborInfoIntervalSec()) _selIndex = i;
             break;
         case SelectTarget::Rebroadcast:
             _selTitle = "REBROADCAST";
             for (int i = 0; i < 3; ++i) _selLabels[i] = RBC_LABELS[i];
             _selCount = 3;
-            _selIndex = (int)ms.getRebroadcastMode() <= 2 ? (int)ms.getRebroadcastMode() : 0;
+            _selIndex = (int)radio.getRebroadcastMode() <= 2 ? (int)radio.getRebroadcastMode() : 0;
             break;
+#endif
         default:
             return;
     }
     _modal = Modal::Select;
     drawModal(M5.Display);
-    EPDDriver::getInstance().flushRect(SEL_X, SEL_TOP, SEL_W, selHeight(_selTarget == SelectTarget::Region ? std::min(4, _selCount - _regionPage * 4) : _selCount));
+    EPDDriver::getInstance().flushRect(SEL_X(), SEL_TOP(), SEL_W, selHeight(_selTarget == SelectTarget::Region ? std::min(4, _selCount - _regionPage * 4) : _selCount));
     noteInteraction();
 }
 
 void ViewSettings::applySelect(int option) {
-    MeshService& ms = MeshService::getInstance();
+    auto& ms = SettingsService::getInstance();
+#if MONOMESH_HAS_LORA
+    auto& radio = MeshService::getInstance();
+#endif
     if (option >= 0 && option < _selCount) _selIndex = option;
     // Never index the value tables with -1: a select opened on a stored value that is not in the
     // list (hand-edited config.json) leaves _selIndex at -1 until an option is tapped.
@@ -1185,42 +1567,51 @@ void ViewSettings::applySelect(int option) {
     if (_selIndex >= _selCount) _selIndex = _selCount - 1;
     switch (_selTarget) {
         case SelectTarget::BuzzerMode:
+#if MONOMESH_HAS_LORA
             BSP::getInstance().setBuzzerMode((BSP::BuzzerMode)_selIndex);
+#else
+            BSP::getInstance().setBuzzerMode(_selIndex ? BSP::BuzzerMode::Disabled : BSP::BuzzerMode::All);
+#endif
             break;
         case SelectTarget::ClockFace:
-            ms.setClockLandscape((_selIndex & 1) != 0);
-            ms.setClockFlip180((_selIndex & 2) != 0);
+            ms.setClockAuto(_selIndex == CLOCK_FACE_AUTO);
+            if (!ms.getClockAuto()) {
+                ms.setClockLandscape((_selIndex & 1) != 0);
+                ms.setClockFlip180((_selIndex & 2) != 0);
+            }
             break;
         case SelectTarget::PowerButton:
             ms.setPowerBtnAction((uint8_t)_selIndex);
             break;
+#if MONOMESH_HAS_LORA
         case SelectTarget::Region:
-            ms.setRadioRegion(RADIO_BANDS[_selIndex].region);
+            radio.setRadioRegion(RADIO_BANDS[_selIndex].region);
             break;
         case SelectTarget::Preset:
-            ms.setModemPreset((ModemPreset)_selIndex);
+            radio.setModemPreset((ModemPreset)_selIndex);
             break;
         case SelectTarget::DutyCycle:
-            ms.setDutyCyclePct((uint8_t)DUTY_VALUES[_selIndex]);
+            radio.setDutyCyclePct((uint8_t)DUTY_VALUES[_selIndex]);
             break;
         case SelectTarget::Role:
-            ms.setNodeRoleAndPersist((NodeRole)_selIndex);
+            radio.setNodeRoleAndPersist((NodeRole)_selIndex);
             break;
         case SelectTarget::NodeInfoInt:
-            ms.setNodeInfoIntervalSec(NI_VALUES[_selIndex]);
+            radio.setNodeInfoIntervalSec(NI_VALUES[_selIndex]);
             break;
         case SelectTarget::TelemetryInt:
-            ms.setTelemetryIntervalSec(TEL_VALUES[_selIndex]);
+            radio.setTelemetryIntervalSec(TEL_VALUES[_selIndex]);
             break;
         case SelectTarget::PositionInt:
-            ms.setPositionIntervalSec(POS_VALUES[_selIndex]);
+            radio.setPositionIntervalSec(POS_VALUES[_selIndex]);
             break;
         case SelectTarget::NeighborInt:
-            ms.setNeighborInfoIntervalSec(NB_VALUES[_selIndex]);
+            radio.setNeighborInfoIntervalSec(NB_VALUES[_selIndex]);
             break;
         case SelectTarget::Rebroadcast:
-            ms.setRebroadcastMode((RebroadcastMode)_selIndex);
+            radio.setRebroadcastMode((RebroadcastMode)_selIndex);
             break;
+#endif
         default:
             break;
     }
@@ -1230,6 +1621,7 @@ void ViewSettings::applySelect(int option) {
 void ViewSettings::openConfirm(ConfirmTarget target) {
     _confirmTarget = target;
     switch (target) {
+#if MONOMESH_HAS_LORA
         case ConfirmTarget::RestoreSecondary:
             _confirmTitle = "RESTORE FROM SD";
             _confirmMsg = "Replace secondary channels\nwith the SD backup?";
@@ -1244,12 +1636,16 @@ void ViewSettings::openConfirm(ConfirmTarget target) {
             break;
         case ConfirmTarget::ClearChat:
             _confirmTitle = "CLEAR CHAT";
-            _confirmMsg = "Delete the whole chat history?\nThis cannot be undone.";
+            _clearChatGeneration = StorageManager::getInstance().getSdMountGeneration();
+            _confirmMsg = StorageManager::getInstance().isSdMounted()
+                ? "Delete local and SD chat?\nThis cannot be undone."
+                : "Delete local chat only?\nNo SD card will be erased.";
             break;
         case ConfirmTarget::ClearNodes:
             _confirmTitle = "CLEAR NODES";
             _confirmMsg = "Forget every discovered node?\nKeys and names are lost.";
             break;
+#endif
         case ConfirmTarget::InstallFirmware:
             _confirmTitle = "INSTALL FIRMWARE";
             _confirmMsg = "Install this update?\nThe device will restart.";
@@ -1259,16 +1655,19 @@ void ViewSettings::openConfirm(ConfirmTarget target) {
     }
     _modal = Modal::Confirm;
     drawModal(M5.Display);
-    EPDDriver::getInstance().flushRect(CONFIRM_X, CONFIRM_Y, CONFIRM_W, CONFIRM_H);
+    EPDDriver::getInstance().flushRect(CONFIRM_X(), CONFIRM_Y(), CONFIRM_W, CONFIRM_H);
     noteInteraction();
 }
 
 void ViewSettings::applyConfirm() {
+#if MONOMESH_HAS_LORA
     MeshService& ms = MeshService::getInstance();
+#endif
     const ConfirmTarget target = _confirmTarget;
     _modal = Modal::None;
     _confirmTarget = ConfirmTarget::None;
     switch (target) {
+#if MONOMESH_HAS_LORA
         case ConfirmTarget::RestoreSecondary:
             _secondaryError = ms.restoreSecondaryChannels() ? nullptr : "SD BACKUP UNAVAILABLE";
             _modal = Modal::SecondaryList;
@@ -1283,11 +1682,16 @@ void ViewSettings::applyConfirm() {
             ms.regenerateIdentity(true);
             break;
         case ConfirmTarget::ClearChat:
-            ms.clearChatHistory();
+            // A card can be inserted or swapped while the modal is open.
+            if (StorageManager::getInstance().getSdMountGeneration() != _clearChatGeneration)
+                _clearChatResult = "SD changed - tap to retry";
+            else
+                _clearChatResult = ms.clearChatHistory() ? nullptr : "Clear incomplete - retry";
             break;
         case ConfirmTarget::ClearNodes:
             ms.clearDiscoveredNodes();
             break;
+#endif
         case ConfirmTarget::InstallFirmware:
             OtaService::getInstance().install();
             break;
@@ -1308,6 +1712,156 @@ bool ViewSettings::stepArrow(uint8_t button) {
 }
 
 // ---------------------------------------------------------------- touch
+void ViewSettings::onKey(Keyboard::Key key) {
+    auto& ui = UIEngine::getInstance();
+    const bool enter = key.code == 40 || key.code == 88;
+    if (key.code == 41) {
+        if (hasModal()) {
+            _modal = Modal::None;
+            _arrowHeld = 0;
+            ui.requestFullRefresh();
+        } else resetToRoot();
+        return;
+    }
+    if (_modal == Modal::Select) {
+        if (key.code == 81 || key.code == 82) {
+            const int old = _selIndex, page = _regionPage;
+            _selIndex = std::max(0, std::min(_selCount - 1, _selIndex + (key.code == 81 ? 1 : -1)));
+            if (old == _selIndex) return;
+            const bool region = _selTarget == SelectTarget::Region;
+            if (region) _regionPage = _selIndex / 4;
+            if (region && page != _regionPage) {
+                M5.Display.setClipRect(SEL_X(), SEL_TOP(), SEL_W, selHeight(4));
+                drawPage(M5.Display);
+            } else clipSelection(region && old >= 0 ? old % 4 : old, region ? _selIndex % 4 : _selIndex);
+            drawModal(M5.Display);
+            M5.Display.clearClipRect();
+            if (region && page != _regionPage)
+                EPDDriver::getInstance().flushRect(SEL_X(), SEL_TOP(), SEL_W, selHeight(4), false);
+            else flushSelection(region && old >= 0 ? old % 4 : old, region ? _selIndex % 4 : _selIndex);
+        } else if (enter && _selIndex >= 0)
+            handleModalTouch(keyboardClick(SEL_X() + SEL_W / 2, selRowY(_selTarget == SelectTarget::Region ? _selIndex % 4 : _selIndex) + SEL_ROW_H() / 2));
+        return;
+    }
+    if (_modal == Modal::Time || _modal == Modal::Date) {
+        if (enter) {
+            if (_modal == Modal::Time) handleModalTouch(keyboardClick(TimePicker::OK_X() + 10, TimePicker::BTN_Y() + 10));
+            else handleModalTouch(keyboardClick(DatePicker::OK_X() + 10, DatePicker::BTN_Y() + 10));
+        } else if (key.code >= 79 && key.code <= 82) {
+            int button = key.code == 82 ? 1 : key.code == 81 ? 2 : key.code == 79 ? 3 : 4;
+            if (key.shift() && button > 2 && _modal == Modal::Date) button += 2;
+            if (stepArrow(button)) {
+                if (_modal == Modal::Time) {
+                    TimePicker::draw(M5.Display, _timeH, _timeM, true);
+                    EPDDriver::getInstance().flushRect(TimePicker::DIGITS_X(), TimePicker::DIGITS_Y(),
+                                                       TimePicker::DIGITS_W, TimePicker::DIGITS_H, false);
+                } else {
+                    DatePicker::draw(M5.Display, _dateY, _dateM, _dateD, true);
+                    EPDDriver::getInstance().flushRect(DatePicker::DIGITS_X(), DatePicker::DIGITS_Y(),
+                                                       DatePicker::DIGITS_W, DatePicker::DIGITS_H, false);
+                }
+            }
+        }
+        return;
+    }
+    if (hasModal()) return;
+    if (_page == Page::Firmware) {
+        const FirmwareLayout r;
+        if (enter && !key.repeated && !key.mods)
+            handleFirmwareTouch(keyboardClick(r.actionX + r.actionW / 2, r.actionY + ROW_H / 2));
+        return;
+    }
+    RowRect rows[20];
+    const int count = keyboardRows(rows);
+    const bool devices = _page == Page::Wifi || _page == Page::Bluetooth;
+    if (_keyRow >= count) _keyRow = count - 1;
+    const int old = _keyRow;
+    if (count && ((key.code == 81 && old == count - 1) ||
+                  (key.code == 82 && old == (devices && _devicePage ? 5 : 0)))) {
+        const int dir = key.code == 81 ? 1 : -1;
+        if (moveSystemPage(dir) || moveDevicePage(dir)) {
+            _keyRow = dir == 1 ? (devices ? 5 : 0) : keyboardRows(rows) - 1;
+            // System schedules a page redraw, device pages render immediately.
+            if (devices) refreshConnectivity();
+            return;
+        }
+    }
+    bool horizontal = false;
+    if (count && (key.code == 79 || key.code == 80)) {
+        const int from = std::max(0, old);
+        const bool actions = devices && from >= 2 && from <= 4;
+#if MONOMESH_HAS_LORA
+        const bool stepper = (_page == Page::Radio && (from == 3 || from == 4)) ||
+#else
+        const bool stepper =
+#endif
+                             (_page == Page::DateTime && from == 0);
+        if (actions || (landscape() && !(stepper && key.ctrl()) && _page != Page::System && (!devices || from < 2))) {
+            int best = 100000;
+            for (int i = 0; i < count; ++i) {
+                if (devices && (actions ? (i < 2 || i > 4) : i >= 2)) continue;
+                int dx = rows[i].x - rows[from].x;
+                if (key.code == 79 ? dx <= 0 : dx >= 0) continue;
+                int distance = abs(dx) + abs(rows[i].y - rows[from].y) * 10;
+                if (distance < best) {
+                    best = distance;
+                    _keyRow = i;
+                }
+            }
+            if (_keyRow == old) return;
+            horizontal = true;
+        }
+    }
+    if (horizontal || moveRow(key, count)) {
+        if (devices) {
+            if (old != _keyRow) refreshConnectivity();
+        } else if (old != _keyRow) {
+            for (int i : {old, _keyRow}) {
+                if (i < 0 || i >= count) continue;
+                auto r = rows[i];
+                M5.Display.fillRect(r.x - 10, r.y, 6, r.h, TFT_WHITE);
+                markRow(M5.Display, i, r.y, r.h, r.x - 10);
+                EPDDriver::getInstance().flushRect(r.x - 10, r.y, 6, r.h, false);
+            }
+        }
+        return;
+    }
+    if (key.code == 75 || key.code == 78) {
+        _keyRow = -1;
+        scrollPage(key.code == 75 ? -1 : 1);
+        return;
+    }
+    if (!count) return;
+    if (_keyRow < 0) _keyRow = 0;
+    if (_keyRow >= count) return;
+    auto r = rows[_keyRow];
+    int x = r.x + r.w / 2;
+    if (key.code == 79 || key.code == 80) {
+        const int delta = key.code == 79 ? 1 : -1;
+        if (_page == Page::System && _systemPage == 0 && _keyRow < 2) {
+            if (_keyRow == 0) {
+                _sliderBrightness = std::max(0, std::min(100, int(SettingsService::getInstance().getFrontlight()) + delta * 5));
+                SettingsService::getInstance().setFrontlight(_sliderBrightness);
+                BSP::getInstance().setFrontlight(_sliderBrightness);
+            } else {
+                _sliderVolume = std::max(0, std::min(3, int(_sliderVolume) + delta));
+                BSP::getInstance().setBuzzerVolume(_sliderVolume);
+            }
+            SettingsService::getInstance().saveConfig(false);
+            redrawRow(_keyRow);
+            return;
+        }
+#if MONOMESH_HAS_LORA
+        if (!(_page == Page::Radio && (_keyRow == 3 || _keyRow == 4)) &&
+#else
+        if (
+#endif
+            !(_page == Page::DateTime && _keyRow == 0)) return;
+        x = (delta > 0 ? stepperPlusX(r) : stepperMinusX(r)) + 10;
+    } else if (!enter && key.code != 44) return;
+    handleTouch(keyboardClick(x, r.y + r.h / 2));
+}
+
 bool ViewSettings::handleTouch(const TouchEvent& ev) {
     // Modals consume everything while they are up.
     if (_modal != Modal::None) return handleModalTouch(ev);
@@ -1319,10 +1873,12 @@ bool ViewSettings::handleTouch(const TouchEvent& ev) {
     switch (_page) {
         case Page::Root: return handleRootTouch(ev);
         case Page::System: return handleSystemTouch(ev);
+#if MONOMESH_HAS_LORA
         case Page::Radio: return handleRadioTouch(ev);
         case Page::Channels: return handleChannelsTouch(ev);
         case Page::Node: return handleNodeTouch(ev);
         case Page::Mesh: return handleMeshTouch(ev);
+#endif
         case Page::DateTime: return handleDateTimeTouch(ev);
         case Page::Storage: return handleStorageTouch(ev);
         case Page::Wifi: return handleWifiTouch(ev);
@@ -1337,8 +1893,7 @@ bool ViewSettings::handleRootTouch(const TouchEvent& ev) {
     // different row, and opening the category under the release point would be a misfire.
     if (ev.type != TouchEventType::Click) return false;
     for (int i = 0; i < ROOT_COUNT; ++i) {
-        const int y = viewBodyTop() + i * (ROOT_ROW_H + ROOT_GAP);
-        if (inRect(ev, CONTENT_X, y, CONTENT_W, ROOT_ROW_H)) {
+        if (inRow(ev, rootRow(i))) {
             gotoPage((Page)((int)Page::System + i));
             return true;
         }
@@ -1346,13 +1901,13 @@ bool ViewSettings::handleRootTouch(const TouchEvent& ev) {
     return false;
 }
 
-bool ViewSettings::moveWifiPage(int direction) {
-    if (_page != Page::Wifi) return false;
-    const size_t count = ConnectivityService::getInstance().networks().size();
-    if (direction > 0 && (_wifiPage + 1) * wifiNetworksPerPage() < count) {
-        ++_wifiPage;
-    } else if (direction < 0 && _wifiPage > 0) {
-        --_wifiPage;
+bool ViewSettings::moveDevicePage(int direction) {
+    if (_page != Page::Wifi && _page != Page::Bluetooth) return false;
+    const size_t count = _page == Page::Bluetooth ? Bluetooth::panel().count : ConnectivityService::getInstance().networks().size();
+    if (direction > 0 && (_devicePage + 1) * wifiNetworksPerPage() < count) {
+        ++_devicePage;
+    } else if (direction < 0 && _devicePage > 0) {
+        --_devicePage;
     } else {
         return false;
     }
@@ -1362,13 +1917,13 @@ bool ViewSettings::moveWifiPage(int direction) {
 }
 
 bool ViewSettings::handleWifiTouch(const TouchEvent& ev) {
-    if (ev.type == TouchEventType::SwipeUp) return moveWifiPage(1);
-    if (ev.type == TouchEventType::SwipeDown) return moveWifiPage(-1);
+    if (ev.type == TouchEventType::SwipeUp) return moveDevicePage(1);
+    if (ev.type == TouchEventType::SwipeDown) return moveDevicePage(-1);
     if (ev.type != TouchEventType::Click) return false;
     auto& connectivity = ConnectivityService::getInstance();
     auto hit = [&](int index) {
         const auto row = standardRow(index);
-        return inRect(ev, CONTENT_X, row.y, CONTENT_W, row.h);
+        return inRow(ev, row);
     };
     if (hit(0)) {
         connectivity.setWifiEnabled(!connectivity.wifiRequested());
@@ -1379,7 +1934,7 @@ bool ViewSettings::handleWifiTouch(const TouchEvent& ev) {
         return true;
     }
     if (!connectivity.wifiEnabled()) return false;
-    if (inRect(ev, WIFI_SAVED_X, wifiActionY(), WIFI_SAVED_W, ROW_H)) {
+    if (inRect(ev, WIFI_SAVED_X(), wifiActionY(), WIFI_SAVED_W(), ROW_H)) {
         if (wifiCanCancel(connectivity) || (!connectivity.busy() && connectivity.wifiConnected())) {
             connectivity.disconnect();
         } else if (!connectivity.busy()) {
@@ -1387,31 +1942,31 @@ bool ViewSettings::handleWifiTouch(const TouchEvent& ev) {
         }
         return true;
     }
-    if (inRect(ev, CONTENT_X, wifiActionY(), WIFI_ACTION_W, ROW_H)) {
+    if (inRect(ev, CONTENT_X, wifiActionY(), WIFI_ACTION_W(), ROW_H)) {
         if (!connectivity.busy()) {
-            _wifiPage = 0;
+            _devicePage = 0;
             connectivity.scan();
         }
         return true;
     }
-    if (inRect(ev, WIFI_WPS_X, wifiActionY(), WIFI_ACTION_W, ROW_H)) {
+    if (inRect(ev, WIFI_WPS_X(), wifiActionY(), WIFI_ACTION_W(), ROW_H)) {
         if (!connectivity.busy()) connectivity.startWps();
         return true;
     }
-    if (inRect(ev, WIFI_PREV_X, wifiPanelY(), WIFI_PAGE_BUTTON_W, WIFI_PANEL_HEADER_H)) {
-        return moveWifiPage(-1);
+    if (inRect(ev, WIFI_PREV_X(), wifiPanelY(), WIFI_PAGE_BUTTON_W, WIFI_PANEL_HEADER_H)) {
+        return moveDevicePage(-1);
     }
-    if (inRect(ev, WIFI_NEXT_X, wifiPanelY(), WIFI_PAGE_BUTTON_W, WIFI_PANEL_HEADER_H)) {
-        return moveWifiPage(1);
+    if (inRect(ev, WIFI_NEXT_X(), wifiPanelY(), WIFI_PAGE_BUTTON_W, WIFI_PANEL_HEADER_H)) {
+        return moveDevicePage(1);
     }
     if (connectivity.busy()) return false;
 
     const auto& networks = connectivity.networks();
     const size_t pageSize = wifiNetworksPerPage();
-    const size_t first = _wifiPage * pageSize;
+    const size_t first = _devicePage * pageSize;
     const int firstY = wifiFirstNetworkY(connectivity);
     for (size_t i = 0; i < pageSize && first + i < networks.size(); ++i) {
-        if (!inRect(ev, CONTENT_X, firstY + i * WIFI_NETWORK_H, CONTENT_W, WIFI_NETWORK_H)) continue;
+        if (!inRect(ev, CONTENT_X, firstY + i * WIFI_NETWORK_H, viewWidth() - 2 * CONTENT_X, WIFI_NETWORK_H)) continue;
         const auto& network = networks[first + i];
         if (!network.supported || connectivity.isConnectedTo(network)) return true;
         if (network.secured) {
@@ -1427,14 +1982,59 @@ bool ViewSettings::handleWifiTouch(const TouchEvent& ev) {
 }
 
 bool ViewSettings::handleBluetoothTouch(const TouchEvent& ev) {
-    if (ev.type != TouchEventType::Click || !inRect(ev, CONTENT_X, viewBodyTop(), CONTENT_W, ROW_H)) return false;
+    if (ev.type == TouchEventType::SwipeUp) return moveDevicePage(1);
+    if (ev.type == TouchEventType::SwipeDown) return moveDevicePage(-1);
+    if (ev.type != TouchEventType::Click) return false;
     auto& connectivity = ConnectivityService::getInstance();
-    connectivity.setBluetoothEnabled(!connectivity.bluetoothRequested());
+    if (connectivity.bluetoothEnabled()) {
+        const auto prompt = Bluetooth::panel();
+        if (prompt.comparing) {
+            if (_connectivityRevision == connectivity.revision()) {
+                if (inRect(ev, CONTENT_X, wifiActionY(), WIFI_ACTION_W(), ROW_H))
+                    Bluetooth::confirmPairing(prompt.number, false);
+                if (inRect(ev, WIFI_SAVED_X(), wifiActionY(), WIFI_SAVED_W(), ROW_H))
+                    Bluetooth::confirmPairing(prompt.number, true);
+            }
+            return true;
+        }
+    }
+    if (inRow(ev, standardRow(0))) {
+        connectivity.setBluetoothEnabled(!connectivity.bluetoothRequested());
+        return true;
+    }
+    if (!connectivity.bluetoothEnabled() || _connectivityRevision != connectivity.revision()) return false;
+    const auto panel = Bluetooth::panel();
+    const bool ready = !panel.connected && !panel.busy;
+    if (inRow(ev, standardRow(1))) {
+        Bluetooth::setAutomatic(!panel.automatic);
+    } else if (inRect(ev, CONTENT_X, wifiActionY(), WIFI_ACTION_W(), ROW_H)) {
+        if (ready) {
+            _devicePage = 0;
+            Bluetooth::scan();
+        }
+    } else if (inRect(ev, WIFI_WPS_X(), wifiActionY(), WIFI_ACTION_W(), ROW_H)) {
+        if (panel.saved && !panel.busy) Bluetooth::disconnect(true);
+    } else if (inRect(ev, WIFI_SAVED_X(), wifiActionY(), WIFI_SAVED_W(), ROW_H)) {
+        if (!ready) Bluetooth::disconnect(false);
+        else if (panel.saved) Bluetooth::connect(panel.rows[0]);
+    } else if (inRect(ev, WIFI_PREV_X(), wifiPanelY(), WIFI_PAGE_BUTTON_W, WIFI_PANEL_HEADER_H)) {
+        return moveDevicePage(-1);
+    } else if (inRect(ev, WIFI_NEXT_X(), wifiPanelY(), WIFI_PAGE_BUTTON_W, WIFI_PANEL_HEADER_H)) {
+        return moveDevicePage(1);
+    } else if (ready) {
+        const int y = wifiPanelY() + WIFI_PANEL_HEADER_H + WIFI_MESSAGE_H;
+        const size_t size = wifiNetworksPerPage();
+        for (size_t i = 0; i < size && _devicePage * size + i < size_t(panel.count); ++i) {
+            const auto& row = panel.rows[_devicePage * size + i];
+            if (row.connectable && inRect(ev, CONTENT_X, y + i * WIFI_NETWORK_H, viewWidth() - 2 * CONTENT_X, WIFI_NETWORK_H))
+                Bluetooth::connect(row);
+        }
+    }
     return true;
 }
 
 bool ViewSettings::handleSystemTouch(const TouchEvent& ev) {
-    MeshService& ms = MeshService::getInstance();
+    SettingsService& ms = SettingsService::getInstance();
     RowRect r[SYSTEM_N];
     layoutPagedRows(SYSTEM_ROWS, systemRowCount(), _systemPage, r);
 
@@ -1461,7 +2061,7 @@ bool ViewSettings::handleSystemTouch(const TouchEvent& ev) {
         // The gesture must have started inside the row: a Move that lands here after a gesture begun
         // on the nav/status bar must not hijack the slider (startX/startY are the press point).
         const RowRect& dr = r[_dragRow];
-        const bool startedHere = (ev.startX >= CONTENT_X && ev.startX < CONTENT_X + CONTENT_W &&
+        const bool startedHere = (ev.startX >= CONTENT_X && ev.startX < dr.x + dr.w &&
                                   ev.startY >= dr.y && ev.startY < dr.y + dr.h);
         if (!startedHere) {
             _dragRow = -1;
@@ -1521,12 +2121,20 @@ bool ViewSettings::handleSystemTouch(const TouchEvent& ev) {
     if (ev.type == TouchEventType::SwipeDown) return moveSystemPage(-1);
     if (ev.type != TouchEventType::Click) return false;
 
+#if MONOMESH_HAS_LORA
     if (inRow(ev, r[2])) { // LED notifications
         BSP::getInstance().setLedNotifications(!BSP::getInstance().getLedNotifications());
         markSavePending();
         redrawRow(2);
         return true;
     }
+#else
+    if (inRow(ev, r[2])) {
+        EPDDriver::getInstance().fullClear();
+        UIEngine::getInstance().requestFullRefresh();
+        return true;
+    }
+#endif
     if (inRow(ev, r[3])) { // Map dark theme (containers stay light on disk)
         ms.setMapDarkTheme(!ms.getMapDarkTheme());
         markSavePending();
@@ -1536,9 +2144,22 @@ bool ViewSettings::handleSystemTouch(const TouchEvent& ev) {
     if (inRow(ev, r[4])) { openSelect(SelectTarget::BuzzerMode); return true; }
     if (inRow(ev, r[5])) { openSelect(SelectTarget::ClockFace); return true; }
     if (inRow(ev, r[6])) { openSelect(SelectTarget::PowerButton); return true; }
-    const bool handleToggle = !ms.showNavBar() && inRow(ev, r[9]);
-    if (inRow(ev, r[7]) || inRow(ev, r[8]) || handleToggle) {
-        if (handleToggle) ms.setShowDrawerHandle(!ms.showDrawerHandle());
+    if (inRow(ev, r[8])) {
+        ms.setAutoRotate(!ms.autoRotate());
+        markSavePending();
+        redrawRow(8);
+        return true;
+    }
+    const bool handleToggle = inRow(ev, r[10]);
+    if (inRow(ev, r[7]) || inRow(ev, r[9]) || handleToggle) {
+        if (handleToggle && ms.showNavBar()) {
+            ms.setHideNavOnKey(!ms.hideNavOnKey());
+            if (!Keyboard::connected()) {
+                markSavePending();
+                redrawRow(10);
+                return true;
+            }
+        } else if (handleToggle) ms.setShowDrawerHandle(!ms.showDrawerHandle());
         else if (inRow(ev, r[7])) ms.setShowStatusBar(!ms.showStatusBar());
         else ms.setShowNavBar(!ms.showNavBar());
         _systemPage = std::min(_systemPage, layoutPagedRows(SYSTEM_ROWS, systemRowCount(), _systemPage) - 1);
@@ -1549,6 +2170,7 @@ bool ViewSettings::handleSystemTouch(const TouchEvent& ev) {
     return false;
 }
 
+#if MONOMESH_HAS_LORA
 bool ViewSettings::handleRadioTouch(const TouchEvent& ev) {
     MeshService& ms = MeshService::getInstance();
     RowRect r[RADIO_N];
@@ -1567,7 +2189,7 @@ bool ViewSettings::handleRadioTouch(const TouchEvent& ev) {
         if (_slotDraft == 0) _slotDraft = nearestFrequencySlot(region, ms.getModemPreset(), ms.getFrequency());
         _modal = Modal::FrequencySlot;
         drawSlotPicker(M5.Display, false);
-        EPDDriver::getInstance().flushRect(CONFIRM_X, CONFIRM_Y, CONFIRM_W, CONFIRM_H);
+        EPDDriver::getInstance().flushRect(CONFIRM_X(), CONFIRM_Y(), CONFIRM_W, CONFIRM_H);
         noteInteraction();
         return true;
     }
@@ -1730,8 +2352,9 @@ bool ViewSettings::handleMeshTouch(const TouchEvent& ev) {
     return false;
 }
 
+#endif
 bool ViewSettings::handleDateTimeTouch(const TouchEvent& ev) {
-    MeshService& ms = MeshService::getInstance();
+    SettingsService& ms = SettingsService::getInstance();
     RowRect r[DATETIME_N];
     layoutRows(DATETIME_ROWS, DATETIME_N, r);
 
@@ -1758,7 +2381,7 @@ bool ViewSettings::handleDateTimeTouch(const TouchEvent& ev) {
             }
             _modal = Modal::Time;
             drawModal(M5.Display);
-            EPDDriver::getInstance().flushRect(TimePicker::X, TimePicker::Y, TimePicker::W, TimePicker::H);
+            EPDDriver::getInstance().flushRect(TimePicker::X(), TimePicker::Y(), TimePicker::W, TimePicker::H);
             noteInteraction();
             return true;
         }
@@ -1775,7 +2398,7 @@ bool ViewSettings::handleDateTimeTouch(const TouchEvent& ev) {
             if (_dateD < 1 || _dateD > daysInMonth(_dateY, _dateM)) _dateD = 1;
             _modal = Modal::Date;
             drawModal(M5.Display);
-            EPDDriver::getInstance().flushRect(DatePicker::X, DatePicker::Y, DatePicker::W, DatePicker::H);
+            EPDDriver::getInstance().flushRect(DatePicker::X(), DatePicker::Y(), DatePicker::W, DatePicker::H);
             noteInteraction();
             return true;
         }
@@ -1785,7 +2408,7 @@ bool ViewSettings::handleDateTimeTouch(const TouchEvent& ev) {
 }
 
 bool ViewSettings::handleStorageTouch(const TouchEvent& ev) {
-    MeshService& ms = MeshService::getInstance();
+    SettingsService& ms = SettingsService::getInstance();
     RowRect r[STORAGE_N];
     layoutRows(STORAGE_ROWS, STORAGE_N, r);
     if (ev.type != TouchEventType::Click) return false;
@@ -1795,34 +2418,33 @@ bool ViewSettings::handleStorageTouch(const TouchEvent& ev) {
         BSP::getInstance().click();
         return true;
     }
+#if MONOMESH_HAS_LORA
     if (inRow(ev, r[2])) { openConfirm(ConfirmTarget::ClearChat); return true; }
     if (inRow(ev, r[3])) { openConfirm(ConfirmTarget::ClearNodes); return true; }
-    if (inRow(ev, r[4])) { // refresh screen: full quality pass
+#endif
+    if (inRow(ev, r[REFRESH_ROW])) { // refresh screen: full quality pass
         EPDDriver::getInstance().fullClear();
         UIEngine::getInstance().requestFullRefresh();
         return true;
     }
-    if (inRow(ev, r[5])) { gotoPage(Page::Firmware); return true; }
-    return inRow(ev, r[0]) || inRow(ev, r[6]) || inRow(ev, r[7]) || inRow(ev, r[8]) ||
-           inRow(ev, r[9]);
+    if (inRow(ev, r[UPDATE_ROW])) { gotoPage(Page::Firmware); return true; }
+    for (const auto& row : r) if (inRow(ev, row)) return true;
+    return false;
 }
 
 bool ViewSettings::handleFirmwareTouch(const TouchEvent& ev) {
     if (ev.type != TouchEventType::Click) return false;
     auto& ota = OtaService::getInstance();
     const auto state = ota.status().state;
-    if (state == OtaService::State::Checking || ota.installing()) return true;
-    if (inRow(ev, standardRow(2))) {
-        ota.check();
-        return true;
-    }
-    if (state == OtaService::State::Available && inRow(ev, standardRow(3))) {
-        openConfirm(ConfirmTarget::InstallFirmware);
-        return true;
-    }
-    return false;
+    const FirmwareLayout r;
+    if (state != _otaStatus.state || !firmwareActionVisible(state) ||
+        !inRect(ev, r.actionX, r.actionY, r.actionW, ROW_H)) return false;
+    if (state == OtaState::Available) openConfirm(ConfirmTarget::InstallFirmware);
+    else ota.check();
+    return true;
 }
 
+#if MONOMESH_HAS_LORA
 void ViewSettings::drawSecondaryModal(M5GFX& gfx) {
     const auto& channels = MeshService::getInstance().getSecondaryChannels();
     if (_modal == Modal::SecondaryList) {
@@ -1913,9 +2535,13 @@ bool ViewSettings::handleSecondaryTouch(const TouchEvent& ev) {
     return true;
 }
 
+#endif
 bool ViewSettings::handleModalTouch(const TouchEvent& ev) {
+#if MONOMESH_HAS_LORA
     if (_modal == Modal::SecondaryList || _modal == Modal::SecondaryEdit) return handleSecondaryTouch(ev);
+#endif
     switch (_modal) {
+#if MONOMESH_HAS_LORA
         case Modal::FrequencySlot: {
             if (ev.type != TouchEventType::Click) return true;
             auto& ms = MeshService::getInstance();
@@ -1932,18 +2558,19 @@ bool ViewSettings::handleModalTouch(const TouchEvent& ev) {
             }
             const int last = frequencySlotCount(ms.getRadioRegion(), ms.getModemPreset());
             for (int i = 0; i < SLOT_STEP_COUNT; ++i) {
-                if (!inRect(ev, slotButtonX(i), SLOT_BUTTON_Y, SLOT_BUTTON_W, SLOT_BUTTON_H)) continue;
+                if (!inRect(ev, slotButtonX(i), SLOT_BUTTON_Y(), SLOT_BUTTON_W, SLOT_BUTTON_H)) continue;
                 const int next = std::max(1, std::min(last, _slotDraft + SLOT_STEPS[i]));
                 if (next != _slotDraft) {
                     _slotDraft = next;
                     drawSlotPicker(M5.Display, true);
-                    EPDDriver::getInstance().flushRect(CONFIRM_X + 12, CONFIRM_Y + 54, CONFIRM_W - 24, 50);
+                    EPDDriver::getInstance().flushRect(CONFIRM_X() + 12, CONFIRM_Y() + 54, CONFIRM_W - 24, 50);
                     noteInteraction();
                 }
                 break;
             }
             return true;
         }
+#endif
         case Modal::Select: {
             if (_selTarget == SelectTarget::Region && (ev.type == TouchEventType::SwipeUp || ev.type == TouchEventType::SwipeDown)) {
                 scrollPage(ev.type == TouchEventType::SwipeUp ? 1 : -1);
@@ -1989,7 +2616,7 @@ bool ViewSettings::handleModalTouch(const TouchEvent& ev) {
                     _arrowNextRepeatMs = millis() + 450;
                     if (stepArrow(_arrowHeld)) {
                         drawTimeModal(M5.Display, true);
-                        EPDDriver::getInstance().flushRect(TimePicker::DIGITS_X, TimePicker::DIGITS_Y,
+                        EPDDriver::getInstance().flushRect(TimePicker::DIGITS_X(), TimePicker::DIGITS_Y(),
                                                            TimePicker::DIGITS_W, TimePicker::DIGITS_H);
                         noteInteraction();
                     }
@@ -2018,7 +2645,7 @@ bool ViewSettings::handleModalTouch(const TouchEvent& ev) {
                     if (yy < 2023) { yy = 2026; mo = 1; dd = 1; }
                 }
                 BSP::getInstance().setLocalDateTime(yy, mo, dd, _timeH, _timeM, 0);
-                MeshService::getInstance().saveConfig(false);
+                SettingsService::getInstance().saveConfig(false);
                 _modal = Modal::None;
                 drawPage(M5.Display);
                 flushContentGrayscale();
@@ -2036,7 +2663,7 @@ bool ViewSettings::handleModalTouch(const TouchEvent& ev) {
                     _arrowNextRepeatMs = millis() + 450;
                     if (stepArrow(_arrowHeld)) {
                         drawDateModal(M5.Display, true);
-                        EPDDriver::getInstance().flushRect(DatePicker::DIGITS_X, DatePicker::DIGITS_Y,
+                        EPDDriver::getInstance().flushRect(DatePicker::DIGITS_X(), DatePicker::DIGITS_Y(),
                                                            DatePicker::DIGITS_W, DatePicker::DIGITS_H);
                         noteInteraction();
                     }
@@ -2061,7 +2688,7 @@ bool ViewSettings::handleModalTouch(const TouchEvent& ev) {
                 BSP::getInstance().getLocalDateTime(yy, mo, dd, hh, mm, ss);
                 if (!BSP::getInstance().isRtcValid()) { hh = _timeH; mm = _timeM; }
                 BSP::getInstance().setLocalDateTime(_dateY, _dateM, _dateD, hh, mm, 0);
-                MeshService::getInstance().saveConfig(false);
+                SettingsService::getInstance().saveConfig(false);
                 _modal = Modal::None;
                 drawPage(M5.Display);
                 flushContentGrayscale();

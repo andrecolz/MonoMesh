@@ -26,6 +26,7 @@ public:
 
     void onEnter() override;
     void draw(M5GFX& gfx) override;
+    void onKey(Keyboard::Key key) override;
     bool handleTouch(const TouchEvent& ev) override;
     void update() override;
     bool scrollPage(int8_t direction) override;
@@ -36,10 +37,10 @@ public:
 private:
     // ---- geometry, shared by draw() and handleTouch() so the hit boxes cannot drift ----
     static int mapTop() { return viewTop() + VIEW_HEADER_HEIGHT + 1; }
-    static constexpr int MAP_CX = 240;
+    static int mapCenterX() { return viewWidth() / 2; }
     static int cardY() { return viewBottom() - 70; }
     static constexpr int CARD_H = 60;
-    static constexpr int FAB_X = 412;
+    static int fabX() { return viewWidth() - 68; }
     static constexpr int FAB_W = 54;
     static constexpr int FAB_H = 54;
     static int locationButtonY() { return cardY() - 120; }

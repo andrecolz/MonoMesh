@@ -31,26 +31,24 @@ public:
         return instance;
     }
 
-    // Complete face + full-quality refresh. landscape selects the 800x480 orientation, flip180 turns
-    // the face upside down (for a device mounted the other way): both are software only on the
-    // SSD1677, nothing else on the board changes. banner (optional) is the name of a ringing alarm,
-    // drawn above the digits; the minute partial refreshes never touch that band.
-    void drawFace(bool landscape, bool flip180, const char* banner = nullptr);
+    // Complete face and full-quality refresh in the configured orientation. The optional alarm
+    // banner is drawn above the digits and stays in place during minute updates.
+    void drawFace(const char* banner = nullptr);
 
-    // Reads the RTC and, only when the minute changed, redraws the changed digits and refreshes.
-    // Cheap at every low-power wake: it is two I2C reads when nothing changed.
-    void maybeRefresh(bool landscape, bool flip180);
+    // At a minute change, update the digits and check orientation when Auto is active.
+    void maybeRefresh(const char* banner = nullptr);
 
     // Milliseconds to the next RTC minute boundary, capped at maxSliceMs, so the clock sleep slices
     // land on the minute change instead of polling it. Never returns 0.
-    uint32_t msToNextMinute(uint32_t maxSliceMs) const;
+    uint32_t msToNextMinute(int rtcSecond, uint32_t maxSliceMs) const;
 
-    // Forget the last drawn time (leaving the power mode).
+    // Start a clock session with a clean refresh counter and the default Auto orientation.
     void reset() {
         _lastValid = false;
         _lastHour = -1;
         _lastMinute = -1;
         _partials = 0;
+        _rotation = Rotation::Landscape180;
     }
 
     static constexpr uint8_t FULL_CLEAN_EVERY = 10;
@@ -59,6 +57,9 @@ private:
     ClockMode() = default;
     ~ClockMode() = default;
 
+    enum class Rotation : uint8_t { Portrait, Landscape, Portrait180, Landscape180 };
+    Rotation _rotation = Rotation::Landscape180;
+    uint32_t _lastOrientationCheckMs = 0;
     bool _lastValid = false;
     int16_t _lastHour = -1;
     int16_t _lastMinute = -1;
@@ -83,7 +84,9 @@ private:
     };
 
     Layout layoutFor(bool landscape) const;
-    bool applyOrientation(bool landscape, bool flip180);
+    bool useAutoOrientation() const;
+    Rotation sampleOrientation();
+    void drawFace(Rotation rotation, int hour, int minute, bool valid, const char* banner);
     void drawTime(M5GFX& gfx, const Layout& l, int hour, int minute, bool valid,
                   bool hourChanged, bool minuteChanged);
     void refreshRegion(const Layout& l, bool hourChanged, bool minuteChanged);

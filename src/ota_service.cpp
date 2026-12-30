@@ -1,9 +1,13 @@
+#include "settings_service.h"
 #include "ota_service.h"
 
 #include "bsp_papermono.h"
+#include "alarm_service.h"
 #include "connectivity_service.h"
 #include "firmware_version.h"
+#if MONOMESH_HAS_LORA
 #include "mesh_service.h"
+#endif
 #include "mic_recorder.h"
 #include "storage_manager.h"
 
@@ -32,10 +36,24 @@ extern const uint8_t otaPublicKeyEnd[] asm("_binary_tools_ota_public_key_pem_end
 namespace MonoMesh {
 namespace {
 constexpr char TAG[] = "MonoMesh-OTA";
+#ifdef MONOMESH_OTA_INTERNAL_URL
+constexpr bool INTERNAL_FEED = true;
+constexpr char RELEASES_URL[] = MONOMESH_OTA_INTERNAL_URL;
+static_assert(sizeof(RELEASES_URL) <= 200 && RELEASES_URL[sizeof(RELEASES_URL) - 2] == '/',
+              "The internal OTA URL must end in a slash and be shorter than 200 bytes");
+#else
+constexpr bool INTERNAL_FEED = false;
 constexpr char RELEASES_URL[] = "https://github.com/andrecolz/MonoMesh/releases/";
+#endif
+#if MONOMESH_HAS_LORA
 constexpr char TARGET[] = "monomesh-paper-mono-ota-v1";
 constexpr char MANIFEST[] = "monomesh-ota.txt";
 constexpr char BINARY[] = "monomesh-paper-mono.bin";
+#else
+constexpr char TARGET[] = "monomesh-paper-mono-lite-ota-v1";
+constexpr char MANIFEST[] = "monomesh-lite-ota.txt";
+constexpr char BINARY[] = "monomesh-paper-mono-lite.bin";
+#endif
 constexpr size_t MAX_MANIFEST = 384;
 constexpr size_t MAX_REDIRECT_URL = 2048;
 constexpr int HTTP_BUFFER_SIZE = 4096;
@@ -89,7 +107,8 @@ private:
         config.user_data = this;
 
         for (int attempt = 0; attempt < 5; ++attempt) {
-            if (strncmp(url, "https://", 8) != 0) return false;
+            if (strncmp(url, "https://", 8) != 0 &&
+                !(INTERNAL_FEED && strncmp(url, "http://", 7) == 0)) return false;
             config.url = url;
             _client = esp_http_client_init(&config);
             _redirect[0] = '\0';
@@ -105,8 +124,8 @@ private:
             _length = esp_http_client_fetch_headers(_client);
             _code = esp_http_client_get_status_code(_client);
             if (_code == 200) return _length >= 0;
-            if (_code != 301 && _code != 302 && _code != 303 && _code != 307 && _code != 308) {
-                ESP_LOGW(TAG, "Unexpected GitHub HTTP status %d on request %d", _code, attempt + 1);
+            if (INTERNAL_FEED || (_code != 301 && _code != 302 && _code != 303 && _code != 307 && _code != 308)) {
+                ESP_LOGW(TAG, "Unexpected OTA HTTP status %d on request %d", _code, attempt + 1);
                 return false;
             }
             if (strncmp(_redirect, "https://", 8) != 0) {
@@ -286,7 +305,7 @@ void OtaService::start(State state) {
         setStatus(state == State::Installing ? State::Available : State::Error, "Connect to Wi-Fi");
         return;
     }
-    setStatus(state, state == State::Checking ? "Checking GitHub" : "Downloading firmware");
+    setStatus(state, state == State::Checking ? "Checking for updates" : "Downloading firmware");
     if (xTaskCreatePinnedToCore(run, "monomesh-ota", 12288, this, 1, nullptr, 0) != pdPASS) {
         setStatus(State::Error, "Could not start update");
     }
@@ -311,10 +330,10 @@ void OtaService::run(void* context) {
 
 void OtaService::checkRelease() {
     Download download;
-    char url[128];
+    char url[288];
     snprintf(url, sizeof(url), "%slatest/download/%s", RELEASES_URL, MANIFEST);
     if (!download.open(url)) {
-        const char* message = download.code() == 404 ? "No OTA release on GitHub" : "GitHub connection failed";
+        const char* message = download.code() == 404 ? "No release found" : "Update server unavailable";
         setStatus(State::Error, message);
         return;
     }
@@ -361,7 +380,7 @@ void OtaService::checkRelease() {
         return;
     }
     if (nextVersion <= currentVersion) {
-        ESP_LOGI(TAG, "Verified GitHub release v%s. Installed firmware is up to date", fields[1]);
+        ESP_LOGI(TAG, "Verified release v%s. Installed firmware is up to date", fields[1]);
         setStatus(State::UpToDate, "Firmware is up to date");
         return;
     }
@@ -376,7 +395,7 @@ const char* OtaService::downloadRelease() {
     if (_release.size < sizeof(esp_image_header_t)) return "Firmware image rejected";
 
     Download download;
-    char url[128];
+    char url[288];
     snprintf(url, sizeof(url), "%sdownload/v%s/%s", RELEASES_URL, _release.version, BINARY);
     if (!download.open(url)) return "Firmware download failed";
     if (download.length() > 0 && static_cast<uint32_t>(download.length()) != _release.size) {
@@ -410,7 +429,7 @@ const char* OtaService::downloadRelease() {
         if (offset != 0 && esp_ota_write_with_offset(handle, sector, SECTOR_SIZE, offset) != ESP_OK) {
             return "Could not write firmware";
         }
-        const uint8_t nextProgress = ((offset + size) * 10 / _release.size) * 10;
+        const uint8_t nextProgress = ((offset + size) * 20 / _release.size) * 5;
         if (nextProgress != progress) {
             progress = nextProgress;
             setStatus(State::Installing, progress == 100 ? "Verifying firmware" : "Downloading firmware", progress);
@@ -465,7 +484,11 @@ void OtaService::update() {
         if (millis() - _prepareStartedAt >= MIC_STOP_TIMEOUT_MS) cancelInstall("MIC save timed out");
         return;
     }
-    if (!MeshService::getInstance().saveConfig(false)) {
+    if (!AlarmService::getInstance().flushPending()) {
+        cancelInstall("Could not save alarms");
+        return;
+    }
+    if (!SettingsService::getInstance().saveConfig(false)) {
         cancelInstall("Could not save settings");
         return;
     }
@@ -490,6 +513,7 @@ void OtaService::beginBootVerification() {
         state != ESP_OTA_IMG_PENDING_VERIFY) return;
 
     _bootPending = true;
+    setStatus(State::VerifyingBoot, "Checking the new firmware");
     esp_timer_create_args_t watchdog = {};
     watchdog.callback = [](void*) {
         // A stalled setup/loop cannot run the health checks. Reset while the
@@ -510,7 +534,9 @@ void OtaService::completeBootSetup(bool initialized) {
         finishBootVerification(false);
         return;
     }
+#if MONOMESH_HAS_LORA
     _bootNeedsRadio = MeshService::getInstance().radioRequested();
+#endif
     _bootChecksStartedAt = millis();
 }
 
@@ -526,9 +552,14 @@ void OtaService::checkBootHealth() {
     if (sinceLastCheck >= BOOT_HEALTH_STABLE_MS) _bootHealthyLoops = 0;
     _bootLastCheckAt = now;
     _bootDisplayReady = _bootDisplayReady || !M5.Display.displayBusy();
-    if (!_bootDisplayReady || !M5.Touch.isEnabled() ||
-        !M5.In_I2C.scanID(I2CAddr::TOUCH_FT) ||
-        (_bootNeedsRadio && !MeshService::getInstance().radioOperational())) {
+
+#if MONOMESH_HAS_LORA
+    const bool radioFailed = _bootNeedsRadio && !MeshService::getInstance().radioOperational();
+#else
+    const bool radioFailed = false;
+#endif
+    if (!_bootDisplayReady || !M5.Touch.isEnabled() || radioFailed ||
+        !M5.In_I2C.scanID(I2CAddr::TOUCH_FT)) {
         _bootHealthyLoops = 0;
         return;
     }
@@ -547,11 +578,13 @@ void OtaService::finishBootVerification(bool healthy) {
         _bootWatchdog = nullptr;
     }
     if (healthy && esp_ota_mark_app_valid_cancel_rollback() == ESP_OK) {
+        setStatus(State::Installed, "Update installed");
         ESP_LOGI(TAG, "OTA functional checks passed; boot confirmed");
         return;
     }
     ESP_LOGE(TAG, "OTA boot verification failed, rolling back");
     const esp_err_t error = esp_ota_mark_app_invalid_rollback_and_reboot();
+    setStatus(State::Error, "Could not confirm firmware");
     ESP_LOGE(TAG, "OTA rollback failed: %s", esp_err_to_name(error));
 }
 

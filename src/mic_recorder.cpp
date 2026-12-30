@@ -1,4 +1,5 @@
 #include "mic_recorder.h"
+#include "mic_dsp.h"
 #include "bsp_papermono.h"
 #include "storage_manager.h"
 #include <algorithm>
@@ -8,6 +9,7 @@
 #include <dirent.h>
 #include <freertos/stream_buffer.h>
 #include <esp_log.h>
+#include <esp_heap_caps.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -16,15 +18,18 @@ namespace {
 
 constexpr const char* TAG = "MonoMesh-MIC";
 constexpr char DIRECTORY[] = "/sdcard/monomesh/recordings";
-constexpr uint32_t SAMPLE_RATE = 16000;
+constexpr uint32_t SAMPLE_RATE = MicDsp::SAMPLE_RATE;
 constexpr size_t CHUNK_SAMPLES = 512;
 constexpr size_t WAV_HEADER_BYTES = 44;
 // Limit RIFF and FAT32 lengths before a write could overflow either one.
 // POSIX seek/truncate on this target uses signed offsets.
-constexpr uint32_t MAX_DATA_BYTES = (INT32_MAX - WAV_HEADER_BYTES) & ~1u;
+constexpr size_t FRAME_BYTES = MicDsp::FRAME * sizeof(int16_t);
+constexpr uint32_t MAX_DATA_BYTES = (INT32_MAX - WAV_HEADER_BYTES) / FRAME_BYTES * FRAME_BYTES;
 constexpr size_t PATH_CAPACITY = 96;
 constexpr size_t WRITE_BYTES = 2048;
-constexpr size_t AUDIO_BUFFER_BYTES = 16 * 1024;
+constexpr size_t AUDIO_BUFFER_BYTES = 128 * 1024;
+static_assert(CHUNK_SAMPLES % MicDsp::FRAME == 0 && WRITE_BYTES % FRAME_BYTES == 0,
+              "Capture and SD blocks must contain complete DSP frames");
 
 void put16(uint8_t* dst, uint16_t value) {
     dst[0] = value;
@@ -149,32 +154,30 @@ struct Capture {
 
 } // namespace
 
-void MicRecorder::handleButton(bool pressed, bool recordingAllowed) {
-    if (pressed == _buttonPressed) return;
-    _buttonPressed = pressed;
-    if (pressed) {
-        _pressedAt = millis();
-        _pressAction = PressAction::Ignore;
-        if (!recordingAllowed) return;
-        if (!_busy.load()) {
-            start();
-            if (_busy.load()) _pressAction = PressAction::Start;
-        } else if (!_stopRequested.load()) {
-            _pressAction = PressAction::Stop;
-        }
-        return;
+bool MicRecorder::handleButton(bool pressed, bool recordingAllowed) {
+    switch (_button.update(pressed, recordingAllowed, busy(), millis(), M5.BtnB.getHoldThresh())) {
+        case MicButton::Action::Next: return true;
+        case MicButton::Action::Start: start(); break;
+        case MicButton::Action::Stop: requestStop(); break;
+        case MicButton::Action::None: break;
     }
+    return false;
+}
 
-    // Start on the down edge so push-to-talk includes the beginning of the speech.
-    // A short release leaves a new recording running. A hold or a second press stops it.
-    const bool held = millis() - _pressedAt >= M5.BtnB.getHoldThresh();
-    if (_pressAction == PressAction::Stop || (_pressAction == PressAction::Start && held)) {
-        requestStop();
-    }
-    _pressAction = PressAction::Ignore;
+void MicRecorder::toggle() {
+    if (_busy.load()) requestStop();
+    else if (!_button.pressed()) start();
+}
+
+uint32_t MicRecorder::recordedMs() const {
+    // Match the mono PCM format in writeHeader, excluding the WAV header.
+    constexpr uint32_t bytesPerSecond = SAMPLE_RATE * sizeof(int16_t);
+    static_assert(bytesPerSecond % 1000 == 0, "PCM must have whole bytes per ms");
+    return _pcmBytes.load(std::memory_order_relaxed) / (bytesPerSecond / 1000);
 }
 
 void MicRecorder::start() {
+    _pcmBytes.store(0, std::memory_order_relaxed);
     auto& storage = StorageManager::getInstance();
     if (!storage.isSdMounted() && !storage.remountSd()) {
         _state.store(State::NoCard);
@@ -183,6 +186,7 @@ void MicRecorder::start() {
 
     int year, month, day, hour, minute, unusedSecond;
     auto& bsp = BSP::getInstance();
+    bsp.stopBuzzer();
     bsp.getLocalDateTime(year, month, day, hour, minute, unusedSecond);
     if (year < 2023 || year > 2099 || month < 1 || month > 12 || day < 1 || day > 31 ||
         hour < 0 || hour > 23 || minute < 0 || minute > 59) {
@@ -195,7 +199,9 @@ void MicRecorder::start() {
     _busy.store(true);
     _state.store(State::Starting);
     // Capture and write independently of display refreshes, the map and radio processing.
-    if (xTaskCreate(run, "mic-recorder", 8192, this, 2, nullptr) != pdPASS) {
+    ESP_LOGI(TAG, "Start: internal=%u largest=%u", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+    if (xTaskCreate(run, "mic-recorder", 6144, this, 2, nullptr) != pdPASS) {
+        ESP_LOGE(TAG, "Recorder task allocation failed");
         _state.store(State::MicError);
         _busy.store(false);
     }
@@ -221,6 +227,7 @@ void MicRecorder::run(void* context) {
     if (result != State::Idle && result != State::AudioDropped) {
         ESP_LOGW(TAG, "Recording ended with state=%u", unsigned(result));
     }
+    ESP_LOGI(TAG, "Recorder stack minimum free=%u", unsigned(uxTaskGetStackHighWaterMark(nullptr)));
     self._state.store(result);
     self._busy.store(false);
     vTaskDelete(nullptr);
@@ -242,40 +249,65 @@ MicRecorder::State MicRecorder::record() {
 
     State result = State::Idle;
     uint32_t bytes = 0;
-    auto stream = xStreamBufferCreate(AUDIO_BUFFER_BYTES, WRITE_BYTES);
+    // Keep ~4 seconds of PCM away from the internal heap used for DMA.
+    // FreeRTOS static streams reserve one byte to distinguish empty from full.
+    StaticStreamBuffer_t control;
+    auto storage = static_cast<uint8_t*>(heap_caps_malloc(AUDIO_BUFFER_BYTES + 1,
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    auto stream = storage
+        ? xStreamBufferCreateStatic(AUDIO_BUFFER_BYTES + 1, WRITE_BYTES, storage, &control)
+        : xStreamBufferCreate(16 * 1024, WRITE_BYTES);
     auto& mic = M5.Mic;
-    if (!stream || !mic.isEnabled()) {
+    // These are software buffers. Only the driver's DMA ring needs internal RAM.
+    struct AudioWork {
+        int16_t samples[2][CHUNK_SAMPLES];
+        int16_t block[WRITE_BYTES / sizeof(int16_t)];
+        MicDsp dsp;
+    };
+    void* memory = heap_caps_malloc(sizeof(AudioWork), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    auto work = memory ? new (memory) AudioWork : nullptr;
+    if (!stream || !work || !mic.isEnabled()) {
+        ESP_LOGE(TAG, "Capture unavailable: stream=%d work=%d mic=%d", !!stream, !!work, mic.isEnabled());
         result = State::MicError;
     } else {
         mic.setSampleRate(SAMPLE_RATE);
         if (!mic.begin()) {
+            ESP_LOGE(TAG, "I2S init failed: internal=%u largest=%u", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
             result = State::MicError;
         } else {
             Capture capture{_stopRequested, stream};
-            int16_t samples[2][CHUNK_SAMPLES];
+            auto& samples = work->samples;
             mic.setBufferReleaseCallback(&capture, Capture::release);
             capture.queue(samples[0]);
             if (!capture.failed.load()) capture.queue(samples[1]);
             if (!capture.failed.load()) _state.store(State::Recording);
 
-            uint8_t block[WRITE_BYTES];
+            auto& dsp = work->dsp;
+            auto& block = work->block;
             uint32_t lastAudio = millis();
             for (;;) {
                 const bool active = capture.pending.load() != 0;
                 const size_t count = xStreamBufferReceive(stream, block, sizeof(block),
                     active ? pdMS_TO_TICKS(100) : 0);
-                if (count != 0) {
-                    const size_t writable = std::min<size_t>(count, MAX_DATA_BYTES - bytes);
+                if (count % FRAME_BYTES != 0) {
+                    ESP_LOGE(TAG, "Unaligned capture: %u bytes", unsigned(count));
+                    result = State::MicError;
+                    break;
+                }
+                if (count != 0 || !active) {
+                    const size_t output = count ? dsp.process(block, count / sizeof(int16_t))
+                                                : dsp.finish(block);
+                    const size_t writable = std::min<size_t>(output * sizeof(int16_t), MAX_DATA_BYTES - bytes);
                     if (fwrite(block, 1, writable, file) != writable) {
                         result = State::SdError;
                         break;
                     }
                     bytes += writable;
+                    _pcmBytes.store(bytes, std::memory_order_relaxed);
                     lastAudio = millis();
-                    if (bytes == MAX_DATA_BYTES) _stopRequested.store(true);
-                } else if (!active) {
-                    break;
+                    if (!count || bytes == MAX_DATA_BYTES) break;
                 } else if (millis() - lastAudio >= 500) {
+                    ESP_LOGE(TAG, "I2S capture stalled");
                     result = State::MicError;
                     break;
                 }
@@ -292,7 +324,10 @@ MicRecorder::State MicRecorder::record() {
             }
         }
     }
+    if (work) work->~AudioWork();
+    heap_caps_free(memory);
     if (stream) vStreamBufferDelete(stream);
+    heap_caps_free(storage);
 
     // Keep an incomplete file on any SD failure. The next mount recovers the
     // frames that made it to the card, with the original timestamp.
@@ -303,6 +338,7 @@ MicRecorder::State MicRecorder::record() {
         return result;
     }
     if (!saved || !closed || rename(partial, path) != 0) return State::SdError;
+    ESP_LOGI(TAG, "WAV saved: %u PCM bytes", unsigned(bytes));
     ++_revision;
     return result;
 }

@@ -29,6 +29,7 @@ namespace Pins {
     // Touch (FT6336G)
     constexpr int TOUCH_INT = 4;
 
+#if MONOMESH_HAS_LORA
     // LoRa (SX1262 on SPI3)
     constexpr int LORA_MOSI = 38;
     constexpr int LORA_MISO = 40;
@@ -36,6 +37,7 @@ namespace Pins {
     constexpr int LORA_NSS  = 41;
     constexpr int LORA_BUSY = 21;
     constexpr int LORA_DIO1 = 5;
+#endif
 
     // Buzzer
     constexpr int BUZZER_PWM = 42;
@@ -47,7 +49,9 @@ namespace I2CAddr {
     constexpr uint8_t IO_EXPANDER = 0x4F;
     constexpr uint8_t RTC_RX8130  = 0x32;
     constexpr uint8_t IMU_BMI270  = 0x68;
+#if MONOMESH_HAS_NFC
     constexpr uint8_t NFC_ST25R   = 0x50;
+#endif
     constexpr uint8_t CHG_IP2315  = 0x75;
     constexpr uint8_t TOUCH_FT    = 0x38;
 }
@@ -55,14 +59,20 @@ namespace I2CAddr {
 // M5IOE1 Pin Assignments
 namespace IOEPins {
     constexpr uint8_t TF_DET      = M5IOE1_PIN_1;
+#if MONOMESH_HAS_LORA
     constexpr uint8_t LORA_ANT_SW = M5IOE1_PIN_2;
+#endif
     constexpr uint8_t EPD_3V3_EN  = M5IOE1_PIN_3;
+#if MONOMESH_HAS_NFC
     constexpr uint8_t NFC_EN      = M5IOE1_PIN_4;
+#endif
     constexpr uint8_t EPD_RST     = M5IOE1_PIN_5;
     constexpr uint8_t TOUCH_RST   = M5IOE1_PIN_6;
     constexpr uint8_t RGB_GREEN   = M5IOE1_PIN_8;
     constexpr uint8_t RGB_BLUE    = M5IOE1_PIN_9;
+#if MONOMESH_HAS_LORA
     constexpr uint8_t LORA_NRST   = M5IOE1_PIN_10;
+#endif
     constexpr uint8_t CHG_I2C_EN  = M5IOE1_PIN_11;
     constexpr uint8_t PDM_EN      = M5IOE1_PIN_12;
     constexpr uint8_t TOUCH_VDD_EN= M5IOE1_PIN_13;
@@ -71,7 +81,9 @@ namespace IOEPins {
 
 // M5PM1 GPIO Assignments
 namespace PM1Pins {
+#if MONOMESH_HAS_LORA
     constexpr m5pm1_gpio_num_t LORA_EN     = M5PM1_GPIO_NUM_2;
+#endif
     constexpr m5pm1_gpio_num_t FRONTLIGHT  = M5PM1_GPIO_NUM_3;
     // RX8130 /IRQ (alarm + timer output): wired to PM1 GPIO0, so the PMIC can power the board back
     // on when the RTC alarm fires while the unit is shut down.
@@ -138,7 +150,9 @@ public:
     // stop the LEDC timer, so without this the beep/LED outlived its configured duration.
     bool hasPendingActivity() const { return _buzzerActive || _ledOffUntil > 0; }
 
+#if MONOMESH_HAS_LORA
     bool setLoRaPower(bool enabled);
+#endif
     void setFrontlight(uint8_t brightnessPercent);
     uint8_t getFrontlight() const { return _currentBrightness; }
     void setLedRxActivity(uint16_t durationMs = 60);
@@ -216,6 +230,11 @@ public:
     // Redraw the screen of the low-power mode currently in use (standby logo or clock face): used
     // when the alarm banner has to be removed after a dismiss.
     void redrawLowPowerScreen();
+    bool readClockAcceleration(float& x, float& y, float& z);
+    // Keep the accelerometer running while an interactive view tracks orientation.
+    bool startAcceleration();
+    bool readAcceleration(float& x, float& y, float& z);
+    bool stopAcceleration();
 
     // Idle-rail helpers used by every low-power mode: the SD rail is cut (after unmounting the FAT),
     // the touch controller stays powered (hibernating it left the panel unresponsive), while the EPD
@@ -224,6 +243,7 @@ public:
     void lowPowerPeripheralsOn();
 
 private:
+    bool _accelerationReady = false;
     BSP() = default;
     ~BSP() = default;
 
@@ -248,10 +268,18 @@ private:
     M5PM1 _pm1;
     M5IOE1 _ioe1;
     bool _pm1Ready = false;
+#if MONOMESH_HAS_LORA
     bool _loraPowerConfigured = false;
+#endif
     bool _ioe1Ready = false;
     uint32_t _ioe1Frequency = 0;
     PowerMode _powerMode = PowerMode::None;
+#if MONOMESH_HAS_LORA
+    PowerMode _adsbPendingMode = PowerMode::None;
+    bool _adsbPowerOffPending = false;
+    bool _adsbLowBatteryPending = false;
+    char _adsbPowerOffLabel[32]{};
+#endif
     uint32_t _wakeCooldownUntil = 0;
     uint8_t _currentBrightness = 30;
 

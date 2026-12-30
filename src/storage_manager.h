@@ -4,10 +4,13 @@
 #include <Preferences.h>
 #include <vector>
 #include <string>
+#if MONOMESH_HAS_LORA
 #include "radio_config.h"
+#endif
 
 namespace MonoMesh {
 
+#if MONOMESH_HAS_LORA
 struct ChannelConfig {
     char name[16];
     uint8_t psk[32];
@@ -89,7 +92,12 @@ struct SettingsConfig {
     uint8_t learnedChanKeyLen = 0;
     uint16_t learnedChanHits = 0;
     bool meshTimeSync = true;      // accept RTC updates carried by mesh packets
+    // Stored separately so older firmware can still read the settings_v1 blob.
+    alignas(uint32_t) bool clockAuto = false;
+    bool hideNavOnKey = true; // separate NVS key, outside the legacy blob
+    bool autoRotate = true; // outside the historic settings blob
 };
+#endif
 
 // One alarm of the ALARMS view. Fixed layout (packed) so the whole list travels as a single NVS
 // blob or as one line per alarm in /monomesh/alarms.txt. The time is local wall-clock, the same
@@ -111,6 +119,14 @@ struct __attribute__((packed)) AlarmRecord {
     bool enabled;
 };
 
+#if MONOMESH_HAS_LORA
+// The old binary record ends with two padding bytes. Only recognize tagged
+// states here; an old outgoing record is not proof of transmission. Acked is
+// a journal event and continues to use the original isAcked bool on disk.
+enum class ChatDelivery : uint16_t {
+    Unknown = 0, Queued = 0xD701, Sent = 0xD702, Failed = 0xD703, Acked = 0xD704
+};
+
 struct SavedMessage {
     uint32_t id;
     uint32_t fromNode;
@@ -124,7 +140,29 @@ struct SavedMessage {
     bool isAcked;
     char timeStr[8];
     char channelPreset[16];
+    ChatDelivery delivery;
+
+    void normalizeDelivery() {
+        if (!isOutgoing || toNode == UINT32_MAX ||
+            delivery < ChatDelivery::Queued || delivery > ChatDelivery::Failed)
+            delivery = ChatDelivery::Unknown;
+    }
+    bool matchesDelivery(uint32_t packet, uint32_t peer, ChatDelivery event) const {
+        if (!isOutgoing || id != packet) return false;
+        if (event == ChatDelivery::Acked) return !peer || toNode == peer || toNode == UINT32_MAX;
+        return toNode == peer && toNode != UINT32_MAX;
+    }
+    void mergeDelivery(ChatDelivery event) {
+        // Copies can reach flash and the SD journal in either order. A late
+        // TX cannot undo a failure; an ACK is definitive even after timeout.
+        if (event == ChatDelivery::Acked) isAcked = true;
+        else if (!isAcked && event > delivery) delivery = event;
+    }
 };
+static_assert(sizeof(SavedMessage) == 276 && offsetof(SavedMessage, isOutgoing) == 248 &&
+              offsetof(SavedMessage, isAcked) == 249 && offsetof(SavedMessage, delivery) == 274,
+              "Preserve the NVS and standby chat record layout");
+#endif
 
 class StorageManager {
 public:
@@ -135,7 +173,9 @@ public:
 
     bool init();
 
+#if MONOMESH_HAS_LORA
     static uint8_t getQuickFrontlight();
+#endif
 
     bool isSdMounted() const { return _sdMounted && !_sdDetachPending; }
     uint32_t getSdMountGeneration() const { return _sdMountGeneration; }
@@ -150,6 +190,7 @@ public:
     uint64_t getSdTotalBytes() const { return _sdTotalBytes; }
     uint64_t getSdFreeBytes() const { return _sdFreeBytes; }
 
+#if MONOMESH_HAS_LORA
     // Settings
     bool loadSecondaryChannelBackup(std::vector<ChannelConfig>& channels);
     bool loadSettings(SettingsConfig& cfg);
@@ -166,6 +207,7 @@ public:
 
     // Channel auto-adapt pair (written once when the pair becomes usable for TX)
     bool saveLearnedChannel(bool valid, uint8_t hash, const uint8_t* key, uint8_t keyLen, uint16_t hits);
+#endif
 
     // Last map view (centre + zoom) so the map reopens where the user left it, and so a user whose
     // tiles are not near the built-in default never starts on an empty area.
@@ -184,11 +226,13 @@ public:
     bool saveAlarms(const std::vector<AlarmRecord>& alarms);
     bool loadAlarms(std::vector<AlarmRecord>& alarms);
 
+#if MONOMESH_HAS_LORA
     // Chat History
     bool appendChatMessage(const SavedMessage& msg);
-    bool updateChatMessageAck(uint32_t id, uint32_t peer);
+    bool updateChatDelivery(uint32_t id, uint32_t peer, ChatDelivery event);
     bool loadChatMessages(std::vector<SavedMessage>& messages);
     bool clearChatHistory();
+#endif
 
 private:
     void (*_sdReleaseHook)(void*) = nullptr;
@@ -196,6 +240,7 @@ private:
     StorageManager() = default;
     ~StorageManager() = default;
 
+#if MONOMESH_HAS_LORA
     // Node list backing stores: CSV on the card when present, NVS blobs (chunked, bounded) when the
     // slot is empty so names/keys survive a reboot anyway.
     bool saveNodesCsv(const std::vector<NodeRecord>& nodes);
@@ -211,6 +256,7 @@ private:
     // Recovery path: the settings mirror on the SD card is read back if NVS has no settings at all
     // (wiped partition, failed writes...), so the node name and the radio config are not lost.
     bool loadSettingsFromConfigJson(SettingsConfig& cfg, bool* secondaryComplete = nullptr);
+#endif
 
     // Alarm persistence helpers: the text mirror (one line per alarm) and the single NVS blob.
     bool saveAlarmsFile(const std::vector<AlarmRecord>& alarms);
@@ -218,6 +264,7 @@ private:
     bool saveAlarmsNvs(const std::vector<AlarmRecord>& alarms);
     bool loadAlarmsNvs(std::vector<AlarmRecord>& alarms);
 
+#if MONOMESH_HAS_LORA
     // Compact node record for the NVS mirror: only what cannot be relearned cheaply (name, key, MAC,
     // last contact). Keeps the mirror to ~1.3 KB instead of ~5.6 KB so the 24 KB NVS partition that
     // also holds settings, keys and the message ring never runs out of space.
@@ -233,13 +280,16 @@ private:
 
     bool _standbyChatMounted = false;
     std::vector<SavedMessage> _pendingSdMessages;
+#endif
     Preferences _pref;
     bool _sdMounted = false;
     bool _sdDetachPending = false;
     int _sdDetectSample = -1;
     uint32_t _sdPollAt = 0;
     uint32_t _sdMountRetryAt = 0;
+#if MONOMESH_HAS_LORA
     uint32_t _settingsMirrorGeneration = 0;
+#endif
     uint32_t _sdMountGeneration = 0;
     uint64_t _sdTotalBytes = 0;
     uint64_t _sdFreeBytes = 0;
@@ -250,9 +300,10 @@ private:
     std::vector<AlarmRecord> _alarmsFileCache;
 
     bool initSdCard();
-    // Promotes a complete <name>.tmp left by an interrupted atomic swap (or deletes a truncated one)
-    // before anything reads the final file.
-    void recoverTempFile(const char* tmpPath, const char* finalPath, size_t maxBytes);
+    bool _alarmsReady = false;
+#if MONOMESH_HAS_LORA
+    bool _settingsReady = false, _nodesReady = false, _messagesReady = false;
+#endif
 };
 
 } // namespace MonoMesh

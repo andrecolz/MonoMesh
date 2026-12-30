@@ -31,8 +31,14 @@ jobs:
       - name: Run tests
         run: python3 -m unittest discover -s tools/tests -v
 
+      - name: Test storage recovery and partial writes
+        run: |
+          g++ -std=c++11 -O2 -Wall -Wextra -Werror tools/tests/test_storage_io.cpp \
+            -Wl,--wrap=rename,--wrap=fwrite -o "$RUNNER_TEMP/test_storage_io"
+          "$RUNNER_TEMP/test_storage_io"
+
   firmware:
-    name: Build firmware M5Paper Mono
+    name: Build PaperMono and PaperMono Lite
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -50,19 +56,23 @@ jobs:
       - name: Installa PlatformIO
         run: |
           python3 -m pip install --upgrade pip
-          python3 -m pip install platformio
+          python3 -m pip install platformio pyelftools
 
       - name: Build
-        run: pio run -e m5paper-mono
+        run: |
+          pio run -e m5paper-mono -e m5paper-mono-lite
+          python3 tools/check_profiles.py
 
       - name: Immagine factory (header DIO obbligatorio)
-        run: python3 tools/make_factory_bin.py -o dist/MonoMesh.factory.bin
+        run: |
+          python3 tools/make_factory_bin.py -o dist/MonoMesh.factory.bin
+          python3 tools/make_factory_bin.py --build-dir .pio/build/m5paper-mono-lite -o dist/MonoMesh-Lite.factory.bin
 
       - name: Carica l'immagine factory
         uses: actions/upload-artifact@v4
         with:
           name: MonoMesh-factory-bin
-          path: dist/MonoMesh.factory.bin
+          path: dist/*.factory.bin
 
       - name: Stage OTA release inputs
         if: startsWith(github.ref, 'refs/tags/v')
@@ -74,6 +84,9 @@ jobs:
             .pio/build/m5paper-mono/bootloader.bin
             .pio/build/m5paper-mono/partitions.bin
             .pio/build/m5paper-mono/firmware.bin
+            .pio/build/m5paper-mono-lite/bootloader.bin
+            .pio/build/m5paper-mono-lite/partitions.bin
+            .pio/build/m5paper-mono-lite/firmware.bin
           include-hidden-files: true
 
   release:
@@ -108,7 +121,8 @@ jobs:
           key_file=$(mktemp)
           trap 'rm -f -- "$key_file"' EXIT
           printf '%s\n' "$OTA_SIGNING_KEY" > "$key_file"
-          python3 tools/make_ota_release.py --tag "$GITHUB_REF_NAME" --build-dir ota-build --key "$key_file"
+          python3 tools/make_ota_release.py --tag "$GITHUB_REF_NAME" --build-dir ota-build/m5paper-mono --key "$key_file"
+          python3 tools/make_ota_release.py --tag "$GITHUB_REF_NAME" --lite --build-dir ota-build/m5paper-mono-lite --key "$key_file"
           echo 'ready=true' >> "$GITHUB_OUTPUT"
 
       - name: Publish all release assets
@@ -130,5 +144,7 @@ jobs:
             fi
           fi
           gh release upload "$GITHUB_REF_NAME" --clobber dist/ota/monomesh-ota.txt \
-            dist/ota/monomesh-paper-mono.bin dist/ota/MonoMesh-USB-migration.zip dist/ota/MonoMesh.factory.bin
+            dist/ota/monomesh-paper-mono.bin dist/ota/MonoMesh-USB-migration.zip dist/ota/MonoMesh.factory.bin \
+            dist/ota/monomesh-lite-ota.txt dist/ota/monomesh-paper-mono-lite.bin \
+            dist/ota/MonoMesh-Lite-USB-migration.zip dist/ota/MonoMesh-Lite.factory.bin
           gh release edit "$GITHUB_REF_NAME" --draft=false --latest

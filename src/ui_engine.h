@@ -2,7 +2,8 @@
 
 #include <Arduino.h>
 #include <M5Unified.h>
-#include <vector>
+#include <array>
+#include "hardware_profile.h"
 #include <string>
 #include <functional>
 #include "views/view_base.h"
@@ -19,14 +20,6 @@ void drawWifiIcon(M5GFX& gfx, int cx, int cy, uint16_t color, int radius = 20,
                   bool disconnected = false, uint16_t background = TFT_WHITE);
 void drawBluetoothIcon(M5GFX& gfx, int cx, int cy, uint16_t color, int halfHeight = 13);
 
-// One entry of the function drawer (swipe up from the bottom bar). The catalogue is append-only:
-// a new function is a new ViewBase in init() plus one entry here, and it shows up in the drawer
-// without touching the 4 buttons of the nav bar (which only carries the last-used ones).
-struct AppEntry {
-    const char* label;
-    int viewIndex;
-};
-
 class UIEngine {
 public:
     static UIEngine& getInstance() {
@@ -39,9 +32,16 @@ public:
     void render();
 
     // View Navigation
-    void setView(int viewIndex);
+    bool setView(int viewIndex);
+    void openFirmwareUpdate();
     int getCurrentViewIndex() const { return _currentViewIndex; }
     bool isMicViewVisible() const;
+#if MONOMESH_HAS_LORA
+    bool isAdsbViewVisible() const; // true even when a menu covers ADS-B (physical escape)
+    void exitAdsbView();
+#else
+    static constexpr bool isAdsbViewVisible() { return false; }
+#endif
     // Pagination from the physical buttons: direction -1 = page up, +1 = page down. Returns false
     // when an overlay (keyboard/quick menu) owns the screen or the view has no pages.
     bool scrollCurrentView(int8_t direction);
@@ -53,6 +53,7 @@ public:
     void openKeyboard(const std::string& initialText, std::function<void(const std::string&)> onSend,
                       bool password = false);
     void closeKeyboard();
+    void editKeyboard(Keyboard::Key key);
     bool isKeyboardOpen() const { return _keyboardOpen; }
 
     // Quick Settings Menu
@@ -75,48 +76,46 @@ private:
     ~UIEngine() = default;
 
     int _currentViewIndex = 0;
-    std::vector<ViewBase*> _views;
+    std::array<ViewBase*, HardwareProfile::ViewCount> _views{};
+#if MONOMESH_HAS_LORA
+    uint32_t _adsbLastTouchAt = 0;
+    bool _adsbExitAwaitPanel = false;
+#endif
 
     // Navigation Bar State. The bar always has 4 buttons: _navHistory maps each position to a
     // function, most recently selected first (only a pick from the drawer reorders it).
-    static constexpr size_t NUM_NAV_ITEMS = 4;
+    static constexpr size_t NUM_NAV_ITEMS = HardwareProfile::navCount;
     static constexpr int NAV_SIDE_MARGIN = 14; // matches the list cards
     static constexpr int NAV_ITEM_GAP = 8;
-    static constexpr int NAV_ITEM_WIDTH =
-        (480 - 2 * NAV_SIDE_MARGIN - (static_cast<int>(NUM_NAV_ITEMS) - 1) * NAV_ITEM_GAP) /
-        static_cast<int>(NUM_NAV_ITEMS);
-
-    static constexpr int navItemX(size_t index) {
-        return NAV_SIDE_MARGIN + static_cast<int>(index) * (NAV_ITEM_WIDTH + NAV_ITEM_GAP);
+    static int navItemWidth() {
+        return (M5.Display.width() - 2 * NAV_SIDE_MARGIN - (int(NUM_NAV_ITEMS) - 1) * NAV_ITEM_GAP) /
+               int(NUM_NAV_ITEMS);
+    }
+    static int navItemX(size_t index) {
+        return NAV_SIDE_MARGIN + int(index) * (navItemWidth() + NAV_ITEM_GAP);
     }
 
-    // Function catalogue: order of the drawer cells (fixed), never reordered by usage. Names are
-    // English; the ones that do not fit a 222 px cell get shortened.
-    static constexpr int SETTINGS_VIEW_INDEX = 3;
-    static constexpr int MIC_VIEW_INDEX = 6;
-    static constexpr size_t NUM_APPS = 7;
-    AppEntry _apps[NUM_APPS] = {
-        { "CHAT", 0 },
-        { "NODES", 1 },
-        { "MAP", 2 },
-        { "SETTINGS", SETTINGS_VIEW_INDEX },
-        { "ALARM", 4 },
-        { "CALC", 5 },
-        { "MIC", MIC_VIEW_INDEX }
-    };
-    int _navHistory[NUM_NAV_ITEMS] = { 0, 1, 2, SETTINGS_VIEW_INDEX };
+    static constexpr int SETTINGS_VIEW_INDEX = HardwareProfile::Settings;
+    static constexpr int MIC_VIEW_INDEX = HardwareProfile::Mic;
+    static constexpr int ADSB_VIEW_INDEX = HardwareProfile::Adsb;
+    static constexpr int NOTES_VIEW_INDEX = HardwareProfile::Notes;
+    static constexpr size_t NUM_APPS = HardwareProfile::appCount;
+    int _navHistory[NUM_NAV_ITEMS]{};
 
     // Status Bar & Redraw tracking
     bool _lastChargingState = false;
     uint8_t _lastRadioIcons = 0;
     bool _needsQuickRedraw = false;
+#if MONOMESH_HAS_LORA
     bool _lastRxActive = false;
     bool _lastTxActive = false;
+#endif
     bool _needsFullRedraw = true;
     bool _needsStatusRedraw = true;
     bool _needsNavRedraw = true;
 
     // Quick Menu Overlay State
+    int _quickFocus = -1;
     bool _quickMenuOpen = false;
     enum class QuickStep : uint8_t { None, Dimmer, Brighter, Quieter, Louder };
     QuickStep _quickStep = QuickStep::None;
@@ -138,12 +137,21 @@ private:
     void openQuickRadioSettings(QuickRadio radio);
 
     // Function Drawer Overlay State
+    void drawDrawerCell(M5GFX&, size_t index);
+    void updateRotation(uint32_t now);
+    size_t _drawerFocus = 0;
+    size_t _paintedDrawerFocus = 0;
     bool _funcDrawerOpen = false;
 
     // Alarm popup: shown while an alarm rings in the normal UI (in standby/clock the alarm uses the
     // clock face + banner instead). It is the topmost overlay and owns every touch while it is up.
+#if MONOMESH_HAS_LORA
     bool _meshTimePopupOpen = false;
+#else
+    static constexpr bool _meshTimePopupOpen = false;
+#endif
     bool _alarmPopupOpen = false;
+    bool _alarmSaveFailed = false;
     bool _alarmPopupSwallow = false;   // swallow the rest of the gesture that dismissed the popup
 
     // Virtual Keyboard State
@@ -153,6 +161,10 @@ private:
     bool _keyboardSymbols = false;
     size_t _keyboardLimit = 0;
     std::string _keyboardBuffer;
+    size_t _keyboardPos = 0;
+    uint32_t _lightSaveAt = 0;
+    void dispatchKey(Keyboard::Key key);
+    void submitKeyboard();
     KeyShift _keyShift = KeyShift::Off;
     std::function<void(const std::string&)> _onKeyboardSend;
 
@@ -160,6 +172,7 @@ private:
     void drawStatusBar(M5GFX& gfx);
     void drawNavBar(M5GFX& gfx);
     void drawKeyboard(M5GFX& gfx);
+    void drawKeyboardPreview(M5GFX& gfx);
     void drawQuickMenu(M5GFX& gfx);
     void drawFuncDrawer(M5GFX& gfx);
     void drawAlarmPopup(M5GFX& gfx);

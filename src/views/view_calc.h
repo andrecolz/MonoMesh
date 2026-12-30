@@ -18,6 +18,7 @@ public:
 
     void onEnter() override;
     void draw(M5GFX& gfx) override;
+    void onKey(Keyboard::Key key) override;
     bool handleTouch(const TouchEvent& ev) override;
     void update() override;
 

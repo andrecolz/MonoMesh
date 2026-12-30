@@ -16,12 +16,12 @@ namespace {
 
 // ---- list geometry ----
 constexpr int CARD_H = 60;
-constexpr int SWITCH_X = CONTENT_X + CONTENT_W - 16 - 76; // switch tap zone starts here
-constexpr int FAB_CX = 428;
+int switchX() { return viewWidth() - 106; } // switch tap zone starts here
+int fabX() { return viewWidth() - 52; }
 constexpr int FAB_R = 30;
 int fabCenterY() { return viewBottom() - 52; }
 int fabTouchTop() { return fabCenterY() - FAB_R - 6; }
-constexpr int TIME_RIGHT = 356;
+int timeRight() { return viewWidth() - 124; }
 
 int alarmCardStep() { return CARD_H + (viewTop() == VIEW_HEADER_MARGIN ? 7 : 8); }
 
@@ -32,10 +32,10 @@ size_t alarmPageSize() {
 // ---- editor rows ----
 enum class EditRow : uint8_t { Name = 0, Time, Repeat, Date, Days, Backlight, WakeFromOff, Ringtone, Delete };
 constexpr int DAYS_H = 64;
-constexpr int DAY_BTN_W = 56;
+int dayWidth() { return landscape() ? 46 : 56; }
 constexpr int DAY_BTN_H = 56;
 constexpr int DAY_BTN_GAP = 6;
-constexpr int DAY_STRIP_W = 7 * DAY_BTN_W + 6 * DAY_BTN_GAP;
+int dayStrip() { return 7 * dayWidth() + 6 * DAY_BTN_GAP; }
 
 const char* REPEAT_LABELS[] = {"ONE DATE", "WEEKLY"};
 const char* TONE_LABELS[] = {"GENTLE", "CALM", "STRONG"};
@@ -45,6 +45,7 @@ int buildEditRows(const AlarmRecord& a, int* ys, int* hs, EditRow* kinds) {
     int n = 0;
     int y = viewBodyTop();
     auto add = [&](EditRow kind, int h) {
+        if (landscape() && n == 4) y = viewBodyTop();
         kinds[n] = kind;
         ys[n] = y;
         hs[n] = h;
@@ -67,7 +68,9 @@ int buildEditRows(const AlarmRecord& a, int* ys, int* hs, EditRow* kinds) {
 }
 
 int dayButtonX(int i) {
-    return CONTENT_X + (CONTENT_W - DAY_STRIP_W) / 2 + i * (DAY_BTN_W + DAY_BTN_GAP);
+    RowRect r;
+    r.column(0);
+    return r.x + (r.w - dayStrip()) / 2 + i * (dayWidth() + DAY_BTN_GAP);
 }
 
 void formatSummary(const AlarmRecord& a, char* out, size_t cap) {
@@ -153,26 +156,13 @@ void ViewAlarm::onEnter() {
 }
 
 void ViewAlarm::onExit() {
-    if (_savePending) {
-        _savePending = false;
-        AlarmService::getInstance().save();
-        ESP_LOGI(TAG, "Flushed pending alarm save on exit");
-    }
+    AlarmService::getInstance().flushPending();
     _page = Page::List;
     _modal = Modal::None;
     _arrowHeld = 0;
 }
 
-void ViewAlarm::markSavePending() {
-    _savePending = true;
-    _saveAtMs = millis() + 1000; // one NVS/SD write per burst of changes
-}
-
 void ViewAlarm::update() {
-    if (_savePending && (int32_t)(millis() - _saveAtMs) >= 0) {
-        _savePending = false;
-        AlarmService::getInstance().save();
-    }
     // Arrow auto-repeat while the finger stays on a time/date arrow (same feel as the settings page).
     if (_arrowHeld != 0) {
         if (!TouchManager::getInstance().isPressed()) {
@@ -181,11 +171,11 @@ void ViewAlarm::update() {
             if (stepArrow(_arrowHeld)) {
                 if (_modal == Modal::Time) {
                     TimePicker::draw(M5.Display, _timeH, _timeM, true);
-                    EPDDriver::getInstance().flushRect(TimePicker::DIGITS_X, TimePicker::DIGITS_Y,
+                    EPDDriver::getInstance().flushRect(TimePicker::DIGITS_X(), TimePicker::DIGITS_Y(),
                                                        TimePicker::DIGITS_W, TimePicker::DIGITS_H);
                 } else if (_modal == Modal::Date) {
                     DatePicker::draw(M5.Display, _dateY, _dateM, _dateD, true);
-                    EPDDriver::getInstance().flushRect(DatePicker::DIGITS_X, DatePicker::DIGITS_Y,
+                    EPDDriver::getInstance().flushRect(DatePicker::DIGITS_X(), DatePicker::DIGITS_Y(),
                                                        DatePicker::DIGITS_W, DatePicker::DIGITS_H);
                 }
             }
@@ -246,10 +236,7 @@ void ViewAlarm::openEditor(int index) {
 }
 
 void ViewAlarm::closeEditor() {
-    if (_savePending) {
-        _savePending = false;
-        AlarmService::getInstance().save();
-    }
+    AlarmService::getInstance().flushPending();
     _editIndex = -1;
     _page = Page::List;
     _modal = Modal::None;
@@ -265,7 +252,6 @@ void ViewAlarm::applyEdit() {
         _editIndex = svc.addAlarm(_draft);
         if (_editIndex < 0) return; // list full: the draft stays on screen unsaved
         _draft = svc.alarms()[(size_t)_editIndex]; // sanitized copy
-        markSavePending();
         return;
     }
     svc.updateAlarm((size_t)_editIndex, _draft);
@@ -274,7 +260,6 @@ void ViewAlarm::applyEdit() {
     if (_editIndex < (int)svc.alarms().size()) {
         _draft = svc.alarms()[(size_t)_editIndex]; // sanitized copy
     }
-    markSavePending();
 }
 
 // ---------------------------------------------------------------- draw
@@ -288,8 +273,8 @@ void ViewAlarm::draw(M5GFX& gfx) {
 }
 
 void ViewAlarm::drawList(M5GFX& gfx) {
-    gfx.fillRect(0, viewTop(), 480, viewHeight(), TFT_WHITE);
-    header(gfx, "ALARMS");
+    gfx.fillRect(0, viewTop(), viewWidth(), viewHeight(), TFT_WHITE);
+    header(gfx, AlarmService::getInstance().saveFailed() ? "ALARMS - SAVE FAILED" : "ALARMS");
 
     const auto& alarms = AlarmService::getInstance().alarms();
     const size_t pageSize = alarmPageSize();
@@ -298,12 +283,7 @@ void ViewAlarm::drawList(M5GFX& gfx) {
     if (_listPage < 1) _listPage = 1;
     if (_listPage > totalPages) _listPage = totalPages;
 
-    char pageText[16];
-    snprintf(pageText, sizeof(pageText), "[%d/%d]", _listPage, totalPages);
-    gfx.setTextColor(TFT_BLACK);
-    gfx.setTextDatum(textdatum_t::middle_right);
-    gfx.setTextSize(2);
-    gfx.drawString(pageText, 466, viewTop() + VIEW_HEADER_HEIGHT / 2);
+    drawPageNumber(gfx, _listPage, totalPages);
 
     if (alarms.empty()) {
         gfx.setTextColor(TFT_BLACK, TFT_WHITE);
@@ -322,8 +302,9 @@ void ViewAlarm::drawList(M5GFX& gfx) {
         const uint16_t fg = a.enabled ? TFT_WHITE : TFT_BLACK;
         const int y = viewBodyTop() + (int)(i - startIdx) * alarmCardStep();
 
-        gfx.drawRoundRect(CONTENT_X, y, CONTENT_W, CARD_H, 6, TFT_BLACK);
-        gfx.fillRoundRect(CONTENT_X + 2, y + 2, CONTENT_W - 4, CARD_H - 4, 4, bg);
+        markRow(gfx, int(i - startIdx), y, CARD_H);
+        gfx.drawRoundRect(CONTENT_X, y, viewWidth() - 28, CARD_H, 6, TFT_BLACK);
+        gfx.fillRoundRect(CONTENT_X + 2, y + 2, viewWidth() - 32, CARD_H - 4, 4, bg);
 
         char name[24];
         char cleanName[24];
@@ -344,20 +325,20 @@ void ViewAlarm::drawList(M5GFX& gfx) {
         snprintf(timeStr, sizeof(timeStr), "%02u:%02u", (unsigned)a.hour, (unsigned)a.minute);
         gfx.setTextSize(3);
         gfx.setTextDatum(textdatum_t::middle_right);
-        gfx.drawString(timeStr, TIME_RIGHT, y + CARD_H / 2);
+        gfx.drawString(timeStr, timeRight(), y + CARD_H / 2);
 
-        switchControl(gfx, SWITCH_X, y + (CARD_H - 34) / 2, a.enabled, fg, bg);
+        switchControl(gfx, switchX(), y + (CARD_H - 34) / 2, a.enabled, fg, bg);
     }
 
     // Floating + (bottom right, above the nav bar).
-    gfx.fillCircle(FAB_CX, fabCenterY(), FAB_R, TFT_BLACK);
-    gfx.fillRect(FAB_CX - 13, fabCenterY() - 3, 27, 7, TFT_WHITE);
-    gfx.fillRect(FAB_CX - 3, fabCenterY() - 13, 7, 27, TFT_WHITE);
+    gfx.fillCircle(fabX(), fabCenterY(), FAB_R, TFT_BLACK);
+    gfx.fillRect(fabX() - 13, fabCenterY() - 3, 27, 7, TFT_WHITE);
+    gfx.fillRect(fabX() - 3, fabCenterY() - 13, 7, 27, TFT_WHITE);
 }
 
 void ViewAlarm::drawEditor(M5GFX& gfx) {
-    gfx.fillRect(0, viewTop(), 480, viewHeight(), TFT_WHITE);
-    header(gfx, "EDIT ALARM");
+    gfx.fillRect(0, viewTop(), viewWidth(), viewHeight(), TFT_WHITE);
+    header(gfx, AlarmService::getInstance().saveFailed() ? "ALARM - SAVE FAILED" : "EDIT ALARM");
 
     int ys[10], hs[10];
     EditRow kinds[10];
@@ -366,8 +347,10 @@ void ViewAlarm::drawEditor(M5GFX& gfx) {
     char value[40];
     for (int i = 0; i < n; ++i) {
         RowRect r;
+        r.column(i / 4);
         r.y = ys[i];
         r.h = hs[i];
+        if (_keyRow == i) gfx.fillRoundRect(r.x - 10, r.y + 3, 6, r.h - 6, 3, TFT_BLACK);
         switch (kinds[i]) {
             case EditRow::Name: {
                 // The name can come from alarms.txt/NVS (hand-editable): never draw raw bytes.
@@ -389,18 +372,18 @@ void ViewAlarm::drawEditor(M5GFX& gfx) {
                 valueRow(gfx, r, "Date", value);
                 break;
             case EditRow::Days: {
-                card(gfx, CONTENT_X, r.y, CONTENT_W, r.h);
+                card(gfx, r.x, r.y, r.w, r.h);
                 for (int d = 0; d < 7; ++d) {
                     const bool on = (_draft.daysMask & (1u << d)) != 0;
                     const int bx = dayButtonX(d);
                     const int by = r.y + (r.h - DAY_BTN_H) / 2;
-                    gfx.drawRoundRect(bx, by, DAY_BTN_W, DAY_BTN_H, 5, TFT_BLACK);
-                    gfx.fillRoundRect(bx + 1, by + 1, DAY_BTN_W - 2, DAY_BTN_H - 2, 4,
+                    gfx.drawRoundRect(bx, by, dayWidth(), DAY_BTN_H, 5, TFT_BLACK);
+                    gfx.fillRoundRect(bx + 1, by + 1, dayWidth() - 2, DAY_BTN_H - 2, 4,
                                       on ? TFT_BLACK : TFT_WHITE);
                     gfx.setTextColor(on ? TFT_WHITE : TFT_BLACK, on ? TFT_BLACK : TFT_WHITE);
                     gfx.setTextDatum(textdatum_t::middle_center);
                     gfx.setTextSize(2);
-                    gfx.drawString(DAY_LABELS[d], bx + DAY_BTN_W / 2, by + DAY_BTN_H / 2);
+                    gfx.drawString(DAY_LABELS[d], bx + dayWidth() / 2, by + DAY_BTN_H / 2);
                 }
                 break;
             }
@@ -415,12 +398,12 @@ void ViewAlarm::drawEditor(M5GFX& gfx) {
                 valueRow(gfx, r, "Ringtone", toneLabel(_draft.tone));
                 break;
             case EditRow::Delete:
-                card(gfx, CONTENT_X, r.y, CONTENT_W, r.h);
-                drawTrashIcon(gfx, CONTENT_X + 34, r.y + r.h / 2, TFT_BLACK);
+                card(gfx, r.x, r.y, r.w, r.h);
+                drawTrashIcon(gfx, r.x + 34, r.y + r.h / 2, TFT_BLACK);
                 gfx.setTextColor(TFT_BLACK, TFT_WHITE);
                 gfx.setTextDatum(textdatum_t::middle_left);
                 gfx.setTextSize(2);
-                gfx.drawString("Delete alarm", CONTENT_X + 64, r.y + r.h / 2);
+                gfx.drawString("Delete alarm", r.x + 64, r.y + r.h / 2);
                 break;
         }
     }
@@ -449,6 +432,92 @@ void ViewAlarm::drawModal(M5GFX& gfx) {
 }
 
 // ---------------------------------------------------------------- touch
+void ViewAlarm::onKey(Keyboard::Key key) {
+    auto& ui = UIEngine::getInstance();
+    const bool enter = key.code == 40 || key.code == 88;
+    if (key.code == 41) {
+        if (hasModal()) {
+            _modal = Modal::None;
+            _arrowHeld = 0;
+            ui.requestFullRefresh();
+        } else resetToRoot();
+        return;
+    }
+    if (_modal == Modal::Select) {
+        if (key.code == 81 || key.code == 82) {
+            const int old = _selIndex;
+            _selIndex = std::max(0, std::min(_selCount - 1, _selIndex + (key.code == 81 ? 1 : -1)));
+            if (old == _selIndex) return;
+            clipSelection(old, _selIndex);
+            drawModal(M5.Display);
+            M5.Display.clearClipRect();
+            flushSelection(old, _selIndex);
+        } else if (enter && _selIndex >= 0)
+            handleModalTouch(keyboardClick(SEL_X() + SEL_W / 2, selRowY(_selIndex) + SEL_ROW_H() / 2));
+        return;
+    }
+    if (_modal == Modal::Time || _modal == Modal::Date) {
+        if (enter) {
+            if (_modal == Modal::Time) handleModalTouch(keyboardClick(TimePicker::OK_X() + 10, TimePicker::BTN_Y() + 10));
+            else handleModalTouch(keyboardClick(DatePicker::OK_X() + 10, DatePicker::BTN_Y() + 10));
+        } else if (key.code >= 79 && key.code <= 82) {
+            int button = key.code == 82 ? 1 : key.code == 81 ? 2 : key.code == 79 ? 3 : 4;
+            if (key.shift() && button > 2 && _modal == Modal::Date) button += 2;
+            if (stepArrow(button)) {
+                if (_modal == Modal::Time) {
+                    TimePicker::draw(M5.Display, _timeH, _timeM, true);
+                    EPDDriver::getInstance().flushRect(TimePicker::DIGITS_X(), TimePicker::DIGITS_Y(),
+                                                       TimePicker::DIGITS_W, TimePicker::DIGITS_H, false);
+                } else {
+                    DatePicker::draw(M5.Display, _dateY, _dateM, _dateD, true);
+                    EPDDriver::getInstance().flushRect(DatePicker::DIGITS_X(), DatePicker::DIGITS_Y(),
+                                                       DatePicker::DIGITS_W, DatePicker::DIGITS_H, false);
+                }
+            }
+        }
+        return;
+    }
+    if (hasModal()) return;
+    if (_page == Page::List) {
+        int rows = int(alarmPageSize());
+        int count = std::min(rows, int(AlarmService::getInstance().alarms().size()) - (_listPage - 1) * rows);
+        if (key.code == 23 && !key.mods && !key.repeated && _keyRow >= 0 && _keyRow < count) {
+            // T toggles the selected alarm through the same switch as touch.
+            handleListTouch(keyboardClick(switchX() + 10, viewBodyTop() + _keyRow * alarmCardStep() + CARD_H / 2));
+        } else if (key.code == 44) {
+            openEditor(-1);
+            _keyRow = 0;
+        } else if (moveListCursor(key, count, viewBodyTop(), alarmCardStep(), CARD_H, rows,
+                                  _listPage > 1, _listPage * rows < int(AlarmService::getInstance().alarms().size()))) return;
+        else if (enter && count > 0) {
+            handleListTouch(keyboardClick(100, viewBodyTop() + std::max(0, _keyRow) * alarmCardStep() + 10));
+            _keyRow = 0;
+        } else ViewBase::onKey(key);
+    } else {
+        int ys[10], hs[10];
+        EditRow kinds[10];
+        int n = buildEditRows(_draft, ys, hs, kinds);
+        const int old = _keyRow;
+        const bool across = landscape() && (key.code == 79 || key.code == 80);
+        if (across) {
+            const int from = std::max(0, old);
+            _keyRow = key.code == 79 ? std::min(n - 1, from % 4 + 4) : from % 4;
+        }
+        if (across || moveRow(key, n)) {
+            if (old == _keyRow) return;
+            for (int i : {old, _keyRow}) {
+                if (i < 0 || i >= n) continue;
+                RowRect r;
+                r.column(i / 4);
+                M5.Display.fillRect(r.x - 10, ys[i], 6, hs[i], TFT_WHITE);
+                markRow(M5.Display, i, ys[i], hs[i], r.x - 10);
+                EPDDriver::getInstance().flushRect(r.x - 10, ys[i], 6, hs[i], false);
+            }
+        } else if (enter && _keyRow < n)
+            handleEditorTouch(keyboardClick(landscape() && _keyRow >= 4 ? 600 : 240, ys[std::max(0, _keyRow)] + 10));
+    }
+}
+
 bool ViewAlarm::handleTouch(const TouchEvent& ev) {
     if (_modal != Modal::None) return handleModalTouch(ev);
     if (_page == Page::Edit) return handleEditorTouch(ev);
@@ -483,7 +552,7 @@ bool ViewAlarm::handleListTouch(const TouchEvent& ev) {
     if (ev.type != TouchEventType::Click && ev.type != TouchEventType::Up) return false;
 
     // Floating + (square hit box a little larger than the circle).
-    if (ev.x >= FAB_CX - FAB_R - 6 && ev.x <= FAB_CX + FAB_R + 6 &&
+    if (ev.x >= fabX() - FAB_R - 6 && ev.x <= fabX() + FAB_R + 6 &&
         ev.y >= fabTouchTop() && ev.y <= fabCenterY() + FAB_R + 6) {
         openEditor(-1);
         return true;
@@ -495,11 +564,13 @@ bool ViewAlarm::handleListTouch(const TouchEvent& ev) {
     const size_t endIdx = std::min(startIdx + pageSize, alarms.size());
     for (size_t i = startIdx; i < endIdx; ++i) {
         const int y = viewBodyTop() + (int)(i - startIdx) * alarmCardStep();
-        if (!inRect(ev, CONTENT_X, y, CONTENT_W, CARD_H)) continue;
-        if (ev.x >= SWITCH_X) {
+        if (!inRect(ev, CONTENT_X, y, viewWidth() - 28, CARD_H)) continue;
+        if (ev.x >= switchX()) {
             AlarmService::getInstance().setEnabled(i, !alarms[i].enabled);
+            M5.Display.setClipRect(CONTENT_X, y, viewWidth() - 2 * CONTENT_X, CARD_H);
             drawList(M5.Display);
-            EPDDriver::getInstance().flushRect(0, viewTop(), 480, viewHeight());
+            M5.Display.clearClipRect();
+            EPDDriver::getInstance().flushRect(CONTENT_X, y, viewWidth() - 2 * CONTENT_X, CARD_H, false);
         } else {
             openEditor((int)i);
         }
@@ -522,6 +593,7 @@ bool ViewAlarm::handleEditorTouch(const TouchEvent& ev) {
 
     for (int i = 0; i < n; ++i) {
         RowRect r;
+        r.column(i / 4);
         r.y = ys[i];
         r.h = hs[i];
         if (!inRow(ev, r)) continue;
@@ -541,7 +613,7 @@ bool ViewAlarm::handleEditorTouch(const TouchEvent& ev) {
                 _timeM = _draft.minute;
                 _modal = Modal::Time;
                 drawModal(M5.Display);
-                EPDDriver::getInstance().flushRect(TimePicker::X, TimePicker::Y, TimePicker::W, TimePicker::H);
+                EPDDriver::getInstance().flushRect(TimePicker::X(), TimePicker::Y(), TimePicker::W, TimePicker::H);
                 return true;
             case EditRow::Repeat:
                 _selTarget = SelectTarget::Repeat;
@@ -552,7 +624,7 @@ bool ViewAlarm::handleEditorTouch(const TouchEvent& ev) {
                 _selIndex = _draft.repeat <= 1 ? _draft.repeat : 0;
                 _modal = Modal::Select;
                 drawModal(M5.Display);
-                EPDDriver::getInstance().flushRect(SEL_X, SEL_TOP, SEL_W, selHeight(_selCount));
+                EPDDriver::getInstance().flushRect(SEL_X(), SEL_TOP(), SEL_W, selHeight(_selCount));
                 return true;
             case EditRow::Date:
                 _dateY = _draft.year;
@@ -563,12 +635,12 @@ bool ViewAlarm::handleEditorTouch(const TouchEvent& ev) {
                 if (_dateD < 1 || _dateD > daysInMonth(_dateY, _dateM)) _dateD = 1;
                 _modal = Modal::Date;
                 drawModal(M5.Display);
-                EPDDriver::getInstance().flushRect(DatePicker::X, DatePicker::Y, DatePicker::W, DatePicker::H);
+                EPDDriver::getInstance().flushRect(DatePicker::X(), DatePicker::Y(), DatePicker::W, DatePicker::H);
                 return true;
             case EditRow::Days: {
                 for (int d = 0; d < 7; ++d) {
                     const int by = r.y + (r.h - DAY_BTN_H) / 2;
-                    if (!inRect(ev, dayButtonX(d), by, DAY_BTN_W, DAY_BTN_H)) continue;
+                    if (!inRect(ev, dayButtonX(d), by, dayWidth(), DAY_BTN_H)) continue;
                     // Keep at least one active day: daysMask == 0 would save a WEEKLY alarm that
                     // alarmMatches() can never fire (same rationale as the WEEKLY preselection).
                     const uint8_t bit = (uint8_t)(1u << d);
@@ -603,12 +675,12 @@ bool ViewAlarm::handleEditorTouch(const TouchEvent& ev) {
                 _selIndex = _draft.tone <= 2 ? _draft.tone : 1;
                 _modal = Modal::Select;
                 drawModal(M5.Display);
-                EPDDriver::getInstance().flushRect(SEL_X, SEL_TOP, SEL_W, selHeight(_selCount));
+                EPDDriver::getInstance().flushRect(SEL_X(), SEL_TOP(), SEL_W, selHeight(_selCount));
                 return true;
             case EditRow::Delete:
                 _modal = Modal::Confirm;
                 drawModal(M5.Display);
-                EPDDriver::getInstance().flushRect(CONFIRM_X, CONFIRM_Y, CONFIRM_W, CONFIRM_H);
+                EPDDriver::getInstance().flushRect(CONFIRM_X(), CONFIRM_Y(), CONFIRM_W, CONFIRM_H);
                 return true;
         }
     }
@@ -636,7 +708,7 @@ bool ViewAlarm::handleModalTouch(const TouchEvent& ev) {
             }
             _modal = Modal::None;
             drawEditor(M5.Display);
-            EPDDriver::getInstance().flushRectGrayscale(0, viewTop(), 480, viewHeight());
+            EPDDriver::getInstance().flushRectGrayscale(0, viewTop(), viewWidth(), viewHeight());
             return true;
         }
         case Modal::Time: {
@@ -647,7 +719,7 @@ bool ViewAlarm::handleModalTouch(const TouchEvent& ev) {
                     _arrowNextRepeatMs = millis() + 450;
                     if (stepArrow(_arrowHeld)) {
                         TimePicker::draw(M5.Display, _timeH, _timeM, true);
-                        EPDDriver::getInstance().flushRect(TimePicker::DIGITS_X, TimePicker::DIGITS_Y,
+                        EPDDriver::getInstance().flushRect(TimePicker::DIGITS_X(), TimePicker::DIGITS_Y(),
                                                            TimePicker::DIGITS_W, TimePicker::DIGITS_H);
                     }
                 }
@@ -661,7 +733,7 @@ bool ViewAlarm::handleModalTouch(const TouchEvent& ev) {
             if (TimePicker::hitCancel(ev)) {
                 _modal = Modal::None;
                 drawEditor(M5.Display);
-                EPDDriver::getInstance().flushRectGrayscale(0, viewTop(), 480, viewHeight());
+                EPDDriver::getInstance().flushRectGrayscale(0, viewTop(), viewWidth(), viewHeight());
                 return true;
             }
             if (TimePicker::hitOk(ev)) {
@@ -670,7 +742,7 @@ bool ViewAlarm::handleModalTouch(const TouchEvent& ev) {
                 applyEdit();
                 _modal = Modal::None;
                 drawEditor(M5.Display);
-                EPDDriver::getInstance().flushRectGrayscale(0, viewTop(), 480, viewHeight());
+                EPDDriver::getInstance().flushRectGrayscale(0, viewTop(), viewWidth(), viewHeight());
                 return true;
             }
             return true;
@@ -683,7 +755,7 @@ bool ViewAlarm::handleModalTouch(const TouchEvent& ev) {
                     _arrowNextRepeatMs = millis() + 450;
                     if (stepArrow(_arrowHeld)) {
                         DatePicker::draw(M5.Display, _dateY, _dateM, _dateD, true);
-                        EPDDriver::getInstance().flushRect(DatePicker::DIGITS_X, DatePicker::DIGITS_Y,
+                        EPDDriver::getInstance().flushRect(DatePicker::DIGITS_X(), DatePicker::DIGITS_Y(),
                                                            DatePicker::DIGITS_W, DatePicker::DIGITS_H);
                     }
                 }
@@ -697,7 +769,7 @@ bool ViewAlarm::handleModalTouch(const TouchEvent& ev) {
             if (DatePicker::hitCancel(ev)) {
                 _modal = Modal::None;
                 drawEditor(M5.Display);
-                EPDDriver::getInstance().flushRectGrayscale(0, viewTop(), 480, viewHeight());
+                EPDDriver::getInstance().flushRectGrayscale(0, viewTop(), viewWidth(), viewHeight());
                 return true;
             }
             if (DatePicker::hitOk(ev)) {
@@ -707,7 +779,7 @@ bool ViewAlarm::handleModalTouch(const TouchEvent& ev) {
                 applyEdit();
                 _modal = Modal::None;
                 drawEditor(M5.Display);
-                EPDDriver::getInstance().flushRectGrayscale(0, viewTop(), 480, viewHeight());
+                EPDDriver::getInstance().flushRectGrayscale(0, viewTop(), viewWidth(), viewHeight());
                 return true;
             }
             return true;
@@ -719,14 +791,13 @@ bool ViewAlarm::handleModalTouch(const TouchEvent& ev) {
                     AlarmService::getInstance().removeAlarm((size_t)_editIndex);
                     _editIndex = -1;
                 }
-                _savePending = false;
                 _modal = Modal::None;
                 _page = Page::List;
                 UIEngine::getInstance().requestFullRefresh();
             } else if (confirmHitCancel(ev) || !inConfirmCard(ev)) {
                 _modal = Modal::None;
                 drawEditor(M5.Display);
-                EPDDriver::getInstance().flushRectGrayscale(0, viewTop(), 480, viewHeight());
+                EPDDriver::getInstance().flushRectGrayscale(0, viewTop(), viewWidth(), viewHeight());
             }
             return true;
         }
