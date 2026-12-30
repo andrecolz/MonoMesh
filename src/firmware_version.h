@@ -1,5 +1,5 @@
 #pragma once
 
 namespace MonoMesh {
-constexpr const char* MONOMESH_VERSION = "1.3.4";
+constexpr const char* MONOMESH_VERSION = "1.4.0";
 }
