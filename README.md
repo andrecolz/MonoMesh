@@ -212,6 +212,10 @@ contains only OTA assets. The standard build uses GitHub Releases over HTTPS.
   access and optionally log frames to microSD. **Mesh messaging pauses while
   ADS-B uses the radio.** Exit the app to restore the previous radio setting.
   See [receiver limitations and diagnostics](docs/experimental-adsb.md).
+
+  Based on [sx1262-adsb](https://github.com/antirez/sx1262-adsb) by
+  [Salvatore Sanfilippo (@antirez)](https://github.com/antirez).
+  Special thanks to antirez for pioneering ADS-B reception with the SX1262.
 - **Radio settings** — configure the region, modem preset, frequency slot,
   transmit power, hop limit, channels, device identity and relay behavior.
 - **Background reception** — keep the radio listening in standby or clock
